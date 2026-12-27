@@ -1,10 +1,8 @@
 /**
  * Policy per market: canonical JSON (RFC 8785 JCS for the subset used here) -> policyHash = sha256(JCS bytes); policyTag = first 4 bytes LE.
- * The pusher serves a market only when the on-chain feed.policyHash equals the hash of a policy in its local policy dir (the allowlist).
+ * The robot serves a market only when the on-chain feed.policyHash equals the hash of the policy that the feed's announcement expands to (user-policy.ts).
  */
 import { createHash } from "node:crypto";
-import * as fs from "node:fs";
-import * as path from "node:path";
 import { PublicKey } from "@solana/web3.js";
 import { policyTagOf } from "./client.ts";
 import { DEX_CODES, FLAGS } from "./user-policy.ts";
@@ -43,7 +41,7 @@ export interface Policy {
   maxSpreadBps: number; minSources: number; moveBps: number; heartbeatSec: number;
   /** a user-token feed (user-policy.ts): its pool sources are under the liquidity floor */
   token?: { mint: string; symbol: string; tier: "standard" | "thin"; flags: string[] };
-  /** the feed's own time limit: never post further than this from the on-chain price, per minute since it was published (value.ts limitMove) */
+  /** of the time when the robots limited moves; part of the hash on chain, not used */
   maxMovePerMinBps?: number;
 }
 export interface LoadedPolicy { policy: Policy; hash: Buffer; hashHex: string; tag: number; file: string }
@@ -139,24 +137,6 @@ export function loadPolicy(raw: unknown, file = "<memory>"): LoadedPolicy {
   const policy = validatePolicy(raw);
   const hash = policyHashOf(raw);
   return { policy, hash, hashHex: hash.toString("hex"), tag: policyTagOf(hash), file };
-}
-
-/** Load every `*.json` in `dir` (the allowlist: a policy file not in the dir is never served). Duplicate markets / feeds / hashes are refused. */
-export function loadPolicyDir(dir: string, o: { allowEmpty?: boolean } = {}): LoadedPolicy[] {
-  const files = fs.readdirSync(dir).filter((f) => f.endsWith(".json")).sort();
-  if (!files.length && !o.allowEmpty) throw new Error(`no policy files (*.json) in ${dir}`);
-  const out: LoadedPolicy[] = [];
-  for (const f of files) {
-    const file = path.join(dir, f);
-    let raw: unknown;
-    try { raw = JSON.parse(fs.readFileSync(file, "utf8")); } catch { throw new Error(`${file} is not valid JSON`); }
-    try { out.push(loadPolicy(raw, file)); } catch (e) { throw new Error(`${file}: ${(e as Error).message}`); }
-  }
-  for (const key of ["market", "feed"] as const) {
-    const seen = new Set<string>();
-    for (const l of out) { if (seen.has(l.policy[key])) throw new Error(`${l.file}: duplicate ${key} ${l.policy[key]}`); seen.add(l.policy[key]); }
-  }
-  return out;
 }
 
 /** Why a market may not be served given the on-chain feed policy hash: null = ok. */

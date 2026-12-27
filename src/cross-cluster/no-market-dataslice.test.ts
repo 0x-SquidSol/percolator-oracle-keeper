@@ -30,6 +30,7 @@ const ALLOWED: Record<string, { count: number; why: string }> = {
   "lean/fastpath.ts": { count: 2, why: "keys-only (length 0) scan of Launcher MarketRecord accounts by cfg (type + one call); every new record is then read whole with getMultipleAccountsInfo and decoded; Core market accounts are never sliced" },
   "lean/rewrite/chain.ts": { count: 1, why: "the first 1,024 bytes of every account the rewrite-v1 keeper reads (a stranger can name a 10 MB account). Markets, portfolios and configs are taken by their exact length, all below 1,024 (asserted below), so a longer account comes as 1,024 bytes and is none of them; the clock and price messages are read at fixed places in front; the v2.2 tiler is not used there" },
   "lean/rewrite/e2e/world.ts": { count: 1, why: "the simulated node of the end-to-end tests cuts as the real one does" },
+  "lean/price/corpus/world.ts": { count: 3, why: "the simulated node of the price attack suite cuts as the real one does; it decodes nothing" },
   "cross-cluster/v22/lifecycle.ts": { count: 1, why: "keys-only discovery scan (length 0); every market found is then read whole (batched getMultipleAccountsInfoAndContext) and decoded by buildV22MarketCtx" },
 };
 

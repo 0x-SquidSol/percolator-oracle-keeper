@@ -1,4 +1,5 @@
 /** The pusher's RPC connections: a keep-alive socket pool (the free devnet RPC meters NEW connections) under the repo's per-method pacer (it meters each method per IP). */
+import { errText } from "./log.ts";
 import type * as https from "node:https";
 import { Connection } from "@solana/web3.js";
 import { createKeepAliveFetch } from "../keepalive-fetch.ts";
@@ -32,7 +33,7 @@ export async function retryTransient<T>(what: string, f: () => Promise<T>, o: { 
   for (let a = 1; ; a++) {
     try { return await f(); } catch (e) {
       if (a >= attempts || !isTransient(e)) throw e;
-      o.log?.(`PFP RETRY step=${what} attempt=${a} err=${String((e as Error)?.message ?? e).split("\n")[0]!.slice(0, 100)}`);
+      o.log?.(`PFP RETRY step=${what} attempt=${a} err=${errText(e)}`);
       await sleep(Math.min(1000 * a, 8000));
     }
   }

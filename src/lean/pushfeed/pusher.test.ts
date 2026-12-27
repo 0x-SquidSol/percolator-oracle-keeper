@@ -3,15 +3,13 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { AddressLookupTableAccount, Keypair, PublicKey, VersionedTransaction, type AccountInfo } from "@solana/web3.js";
+import { AddressLookupTableAccount, Keypair, PublicKey, SYSVAR_CLOCK_PUBKEY, VersionedTransaction, type AccountInfo } from "@solana/web3.js";
 import { KEYS_MAX, KIND, parseFeed } from "./client.ts";
 import type { PusherConn } from "./endpoints.ts";
 import { loadPolicy, type LoadedPolicy, type Policy } from "./policy.ts";
-import { PushFeedPusher, type Hub, type PusherOpts } from "./pusher.ts";
+import { PushFeedPusher, isDue, postTime, type PusherOpts } from "./pusher.ts";
 import { sha256 } from "./batch.ts";
-import type { HubResult } from "./sources/index.ts";
-import type { Obs } from "./value.ts";
-import { feedAccount, setAccount, type FeedOpts } from "./testkit.ts";
+import { clockAccount, feedAccount, pricesOf, setAccount, type FeedOpts, type Mean } from "./testkit.ts";
 
 import { PROG, SET } from "./testkit.ts";
 const T0 = 1_800_000_000_000; // ms
@@ -27,8 +25,8 @@ class FakeConn implements PusherConn {
   mode: "land" | "skip" | "drop" | "error" = "land";
   luts: AddressLookupTableAccount[] = [];
   sigs = new Map<string, number>();
-  accounts = new Map<string, AccountInfo<Buffer> | null>();
-  async getMultipleAccountsInfoAndContext(keys: PublicKey[]) { return { context: { slot: this.slot }, value: keys.map((k) => this.accounts.get(k.toBase58()) ?? null) }; }
+  accounts = new Map<string, AccountInfo<Buffer> | null>(); chain = (): number => T0 / 1000;
+  async getMultipleAccountsInfoAndContext(keys: PublicKey[]) { return { context: { slot: this.slot }, value: keys.map((k) => (k.equals(SYSVAR_CLOCK_PUBKEY) ? clockAccount(this.chain()) : (this.accounts.get(k.toBase58()) ?? null))) }; }
   async getBalance() { return this.balance; }
   async getLatestBlockhash() { this.bhCalls++; return { blockhash: "11111111111111111111111111111111", lastValidBlockHeight: 99 }; }
   async sendRawTransaction(raw: Buffer | Uint8Array) {
@@ -50,20 +48,20 @@ class FakeConn implements PusherConn {
     return { value: sigs.map((s) => (!this.sigs.has(s) ? null : ({ slot: this.sigs.get(s)!, confirmations: 1, err: this.mode === "error" ? { InstructionError: [0, { Custom: 1306 }] } : null, confirmationStatus: "confirmed" } as never))) };
   }
 }
-const hubOf = (f: (market: string, p: Policy) => Obs[]): Hub => ({ async fetch(ps): Promise<HubResult> { return { obs: new Map(ps.map((p) => [p.market, f(p.market, p)])), kinds: new Map([["fixed", { ok: true, requests: ps.length }]]) }; } });
-const fixedObs = (nowSec: number, prices: number[] = [100, 100.2, 100.1], ageSec = 1): Obs[] => prices.map((price, i) => ({ kind: "fixed", id: `fixed:${price}:${i}`, maxAgeSec: 10, price, time: nowSec - ageSec }));
+/** 100.1, of looks between 100 and 100.2, a second ago */
+const said = (ms: number, px = 100.1, ageSec = 1, half = 0.1): Mean => ({ px, at: ms - ageSec * 1000, low: px - half, high: px + half });
 
 interface Rig { pusher: PushFeedPusher; conn: FakeConn; logs: string[]; kp: Keypair; now: { ms: number }; policies: LoadedPolicy[]; dir: string }
-function rig(o: { markets?: number; live?: boolean; hub?: Hub; keyLive?: boolean; hashOverride?: (i: number, h: Buffer) => Buffer; setOver?: Parameters<typeof setAccount>[0]["confCapBps"]; opts?: Partial<PusherOpts>; feedOver?: (i: number) => Partial<FeedOpts> } = {}): Rig {
+function rig(o: { markets?: number; live?: boolean; prices?: PusherOpts["prices"]; keyLive?: boolean; hashOverride?: (i: number, h: Buffer) => Buffer; setOver?: Parameters<typeof setAccount>[0]["confCapBps"]; opts?: Partial<PusherOpts>; feedOver?: (i: number) => Partial<FeedOpts> } = {}): Rig {
   const kp = Keypair.generate(), dir = fs.mkdtempSync(path.join(os.tmpdir(), "pfp-"));
   const policies = Array.from({ length: o.markets ?? 1 }, (_, i) => mkPolicy(`M${i}`));
-  const conn = new FakeConn(), logs: string[] = [], now = { ms: T0 };
+  const conn = new FakeConn(), logs: string[] = [], now = { ms: T0 }; conn.chain = () => now.ms / 1000;
   const others = [Keypair.generate().publicKey, Keypair.generate().publicKey];
   conn.accounts.set(SET.toBase58(), setAccount({ keys: [{ key: others[0]! }, { key: kp.publicKey, live: o.keyLive !== false }, { key: others[1]! }], ...(o.setOver !== undefined ? { confCapBps: o.setOver } : {}) }));
   policies.forEach((p, i) => conn.accounts.set(p.policy.feed, feedAccount({ policyHash: o.hashOverride ? o.hashOverride(i, p.hash) : p.hash, ...(o.feedOver?.(i) ?? {}) })));
   const pusher = new PushFeedPusher({
     conn, programId: PROG, set: SET, payer: kp, policies, live: o.live ?? true, log: (l) => logs.push(l), now: () => now.ms, sleep: async (ms: number) => { now.ms += ms; },
-    hub: o.hub ?? hubOf(() => fixedObs(Math.floor(now.ms / 1000))), healthFile: path.join(dir, "health.json"), archiveDir: path.join(dir, "archive"), ...(o.opts ?? {}),
+    prices: o.prices ?? pricesOf(() => said(now.ms)), healthFile: path.join(dir, "health.json"), archiveDir: path.join(dir, "archive"), ...(o.opts ?? {}),
   });
   return { pusher, conn, logs, kp, now, policies, dir };
 }
@@ -85,9 +83,9 @@ test("live tick: one Post with the right entry, digest = sha256(JCS of the archi
   const tx = VersionedTransaction.deserialize(r.conn.sent[0]!), ix = tx.message.compiledInstructions[0]!;
   const d = Buffer.from(ix.data);
   assert.deepEqual([...d.subarray(0, 8)], [3, 1, 2, 0, 0, 0, 0, 0]);
-  assert.equal(d.readBigUInt64LE(40), 100_100_000n); // median of 100, 100.1, 100.2
-  assert.equal(d.readBigUInt64LE(48), 100_000n); // half the spread 0.2
-  assert.equal(d.readBigUInt64LE(56), BigInt(T0 / 1000 - 1)); // oldest used source time
+  assert.equal(d.readBigUInt64LE(40), 100_100_000n); // the mean
+  assert.equal(d.readBigUInt64LE(48), 100_000n); // half the range of its looks
+  assert.equal(d.readBigUInt64LE(56), BigInt(T0 / 1000 - 1)); // the time of the newest look
   assert.equal(d.readUInt32LE(64), r.policies[0]!.tag);
   const digestHex = d.subarray(8, 40).toString("hex");
   assert.equal(digestHex, res.batches[0]!.digest);
@@ -98,7 +96,7 @@ test("live tick: one Post with the right entry, digest = sha256(JCS of the archi
   assert.equal(rec.digest, digestHex);
   const { jcs } = await import("./policy.ts");
   assert.equal(sha256(jcs(rec.doc)).toString("hex"), digestHex);
-  assert.equal(rec.doc.markets.length, 2); assert.equal(rec.doc.markets[0].sources.length, 3);
+  assert.equal(rec.doc.markets.length, 2); assert.equal(rec.doc.markets[0].sources.length, 1);
   assert.equal(rec.doc.markets[0].value.price, "100100000");
   assert.ok(r.logs.some((l) => l.startsWith("PFP POST ")));
   assert.ok(!r.logs.some((l) => l.startsWith("PFP LAND ")), "landing is read back from the feed on the NEXT tick, nothing blocks this one");
@@ -138,35 +136,21 @@ test("pending SetPolicy on the feed raises an ALERT; a different policy hash pen
 test("feed mismatch (other set / unitExp) and paused feeds are skipped", async () => {
   const a = rig({ feedOver: () => ({ set: Keypair.generate().publicKey }) }); await a.pusher.init(); assert.equal((await a.pusher.tick()).skipped.M0, "feed_mismatch");
   const b = rig({ feedOver: () => ({ unitExp: -9 }) }); await b.pusher.init(); assert.equal((await b.pusher.tick()).skipped.M0, "feed_mismatch");
+  const old = rig({ feedOver: () => ({ v1: true }) }); await old.pusher.init(); assert.equal((await old.pusher.tick()).skipped.M0, "feed_mismatch", "the program of a feed of version 1 limits no step");
   const c = rig({ feedOver: () => ({ paused: true }) }); await c.pusher.init(); assert.equal((await c.pusher.tick()).skipped.M0, "paused");
-  assert.equal(a.conn.sent.length + b.conn.sent.length + c.conn.sent.length, 0);
+  assert.equal(old.conn.sent.length + a.conn.sent.length + b.conn.sent.length + c.conn.sent.length, 0);
 });
 test("due logic over ticks: second tick is not due (no tx); a move > moveBps posts; the heartbeat posts", async () => {
-  let prices = [100, 100.2, 100.1];
-  const r = rig({ hub: hubOf(() => fixedObs(Math.floor(r.now.ms / 1000), prices, 0)) }); await r.pusher.init();
+  let px = 100.1;
+  const r = rig({ prices: pricesOf(() => said(r.now.ms, px, 0)) }); await r.pusher.init();
   assert.equal((await r.pusher.tick()).sent, 1);
   r.now.ms += 2000;
   const t2 = await r.pusher.tick(); assert.equal(t2.sent, 0); assert.deepEqual(t2.notDue, ["M0"]); assert.equal(r.conn.sent.length, 1);
-  prices = [100.5, 100.7, 100.6]; r.now.ms += 2000; // +0.5% > 10 bps
+  px = 100.6; r.now.ms += 2000; // +0.5% > 10 bps
   assert.equal((await r.pusher.tick()).sent, 1);
   r.now.ms += 4000; assert.equal((await r.pusher.tick()).sent, 0);
   r.now.ms += 4000; assert.equal((await r.pusher.tick()).sent, 1); // 8 s since the last landed post
   assert.equal(r.conn.sent.length, 3);
-});
-test("local conf-cap skip: sources that disagree by more than confCapBps are never posted (reason conf_cap)", async () => {
-  const r = rig({ setOver: 20n, hub: hubOf(() => fixedObs(Math.floor(T0 / 1000), [100, 100.6])) }); await r.pusher.init(); // conf 0.3 on 100.3 = ~30 bps > 20
-  const res = await r.pusher.tick();
-  assert.equal(res.skipped.M0, "conf_cap"); assert.equal(r.conn.sent.length, 0);
-  assert.ok(r.logs.some((l) => l.includes("reason=conf_cap")));
-});
-test("fewer than minSources fresh, or spread too wide: skip + metric", async () => {
-  const stale = rig({ hub: hubOf(() => [...fixedObs(T0 / 1000, [100, 100.1], 1), ...fixedObs(T0 / 1000, [100.2], 99)]) });
-  await stale.pusher.init(); assert.equal((await stale.pusher.tick()).sent, 1); // two fresh >= minSources 2
-  const few = rig({ hub: hubOf(() => [...fixedObs(T0 / 1000, [100], 1), ...fixedObs(T0 / 1000, [100.2], 99)]) });
-  await few.pusher.init(); assert.equal((await few.pusher.tick()).skipped.M0, "min_sources");
-  assert.equal(few.pusher.health.markets.M0!.skips.min_sources, 1); assert.equal(few.pusher.health.markets.M0!.sourcesFresh, 1);
-  const wide = rig({ hub: hubOf(() => fixedObs(T0 / 1000, [100, 103])) });
-  await wide.pusher.init(); assert.equal((await wide.pusher.tick()).skipped.M0, "spread");
 });
 test("batch split: 60 due markets go out as several Posts by serialized size, each <= 1232 B and <= 28 entries, nothing lost or duplicated", async () => {
   const r = rig({ markets: 60 }); await r.pusher.init();
@@ -209,18 +193,18 @@ test("a Post that never shows up on chain: no re-send while it may still land; a
   assert.match(r.pusher.health.lastError, /not on chain/); assert.equal(t3.sent, 1);
   r.now.ms += 2000; await r.pusher.tick(); assert.equal(r.pusher.health.consecutiveTxFailures, 0);
 });
-test("a transaction the chain rejected is reported with its error, then the market is retried", async () => {
+test("a transaction the chain rejected is reported, then the market is retried", async () => {
   const r = rig({ opts: { landWaitMs: 5_000 } }); await r.pusher.init(); r.conn.mode = "error";
   await r.pusher.tick(); r.now.ms += 6000; const t = await r.pusher.tick();
-  assert.match(r.pusher.health.lastError, /failed: .*1306/); assert.equal(t.sent, 1);
-  assert.ok(r.logs.some((l) => l.startsWith("PFP FAIL stage=post") && l.includes("1306")));
+  assert.match(r.pusher.health.lastError, /failed on chain/); assert.equal(t.sent, 1);
+  assert.ok(r.logs.some((l) => l.startsWith("PFP FAIL stage=post") && l.includes("failed on chain")));
 });
-test("health file: per-market value, sources fresh/total, landed slot, skips, failures, payer balance; low balance alerts", async () => {
+test("health file: per-market value, what the price package says, landed slot, skips, failures, payer balance; low balance alerts", async () => {
   const r = rig({ markets: 2, hashOverride: (i, h) => (i === 1 ? Buffer.alloc(32, 3) : h) }); r.conn.balance = 100_000_000; await r.pusher.init();
   await r.pusher.tick(); r.now.ms += 2000; await r.pusher.tick();
   const h = JSON.parse(fs.readFileSync(path.join(r.dir, "health.json"), "utf8"));
   assert.equal(h.pusher, r.kp.publicKey.toBase58()); assert.equal(h.keyIdx, 1); assert.equal(h.payerLamports, 100_000_000); assert.equal(h.payerLow, true);
-  assert.equal(h.markets.M0.sourcesFresh, 3); assert.equal(h.markets.M0.sourcesTotal, 3); assert.equal(h.markets.M0.lastValue.price, "100100000");
+  assert.deepEqual(h.prices, {}); assert.equal(h.clockBehindSec, 0); assert.equal(h.markets.M0.lastValue.price, "100100000");
   assert.ok(h.markets.M0.lastLandedSlot > 1000); assert.equal(h.markets.M1.skips.allowlist, 2); assert.equal(h.markets.M1.servable, false);
   assert.equal(h.markets.M0.consecutiveFailures, 0); assert.equal(h.txLanded, 1);
   assert.ok(r.logs.some((l) => l.startsWith("PFP ALERT kind=low_balance")));
@@ -234,11 +218,6 @@ test("a landed Post whose entry the program skipped (confirmed, but our record d
   assert.equal(r.pusher.health.markets.M0!.skips.onchain_skip, 1); assert.equal(r.pusher.health.txFailed, 0);
   assert.equal(t.sent, 0); assert.deepEqual(t.notDue, ["M0"]); // 5 s since the send < heartbeat 8 s
   r.now.ms += 4000; assert.equal((await r.pusher.tick()).sent, 1);
-});
-test("sources are judged at the time they answered: a slow tick (rate-limited RPC) does not turn fresh sources into 'future'", async () => {
-  const r = rig({ hub: { async fetch(ps) { r.now.ms += 15_000; const nowSec = Math.floor(r.now.ms / 1000); return { obs: new Map(ps.map((p) => [p.market, fixedObs(nowSec, [100, 100.2, 100.1], 0)])), kinds: new Map() }; } } });
-  await r.pusher.init(); const t = await r.pusher.tick();
-  assert.equal(t.sent, 1); assert.deepEqual(t.skipped, {});
 });
 test("key removed from the set mid-run: ALERT and no post", async () => {
   const r = rig(); await r.pusher.init();
@@ -281,7 +260,7 @@ test("tick phase: every tick starts on a multiple of tickMs + phase (the first t
 });
 test("config: PFP_TICK_PHASE_MS unset = no phase (today's loop); set = a number in [0, 3600000]", async () => {
   const { parseConfig } = await import("./config.ts");
-  const env = { PFP_RPC_URL: "http://127.0.0.1:8821/pushfeed", PFP_KEYPAIR: "k", PFP_PROGRAM_ID: "p", PFP_SET: "s", PFP_POLICY_DIR: "d" };
+  const env = { PFP_RPC_URL: "http://127.0.0.1:8821/pushfeed", PFP_KEYPAIR: "k", PFP_PROGRAM_ID: "p", PFP_SET: "s", PFP_PROVIDERS: "f", PFP_ADAPTER_PROGRAM: "a", PFP_CORE_PROGRAM: "c" };
   assert.equal(parseConfig(env, []).tickPhaseMs, undefined);
   assert.equal(parseConfig({ ...env, PFP_TICK_PHASE_MS: "17000", PFP_TICK_MS: "30000" }, []).tickPhaseMs, 17_000);
   assert.equal(parseConfig({ ...env, PFP_TICK_PHASE_MS: "0" }, []).tickPhaseMs, 0);
@@ -297,11 +276,52 @@ test("blockhash: a failed fetch backs off (no call while it lasts), a recent blo
   assert.equal((await r.pusher.tick()).sent, 1); assert.equal(r.conn.bhCalls, 1);
   fail = true;
   const s1 = await tick(); assert.equal(r.conn.bhCalls, 2); assert.equal(s1.error, undefined); assert.equal(s1.sent, 1, "fetch failed (back-off 2 s) but the blockhash from 10 s ago is reused: the Post goes out");
-  const s2 = await tick(); assert.equal(r.conn.bhCalls, 3); assert.equal(s2.sent, 1); // 2 s back-off over: tried again, failed (back-off 4 s)
-  const s3 = await tick(); assert.equal(r.conn.bhCalls, 4); assert.equal(s3.sent, 1); // failed again (back-off 8 s); the blockhash is 30 s old, still reusable
-  const s4 = await tick(); assert.equal(r.conn.bhCalls, 5); assert.equal(s4.sent, 0); assert.match(s4.error!, /429/); // 40 s old: nothing to reuse, the RPC's error is the tick's error (back-off 16 s)
+  const s2 = await tick(); assert.equal(r.conn.bhCalls, 3); assert.equal(s2.sent, 1); // 20 s old: with slots of 200 ms it still lands
+  const s3 = await tick(); assert.equal(r.conn.bhCalls, 4); assert.equal(s3.sent, 0); assert.match(s3.error!, /^error 429$/); // 30 s old: nothing to reuse (back-off 8 s)
+  const s4 = await tick(); assert.equal(r.conn.bhCalls, 5); assert.equal(s4.sent, 0); // failed again (back-off 16 s)
   const s5 = await tick(); assert.equal(r.conn.bhCalls, 5, "inside the back-off: no RPC call"); assert.match(s5.error!, /backing off after 4 failure/);
   fail = false;
   const s6 = await tick(); assert.equal(r.conn.bhCalls, 6); assert.equal(s6.error, undefined); assert.equal(s6.sent, 1); // back-off over: one call, it works
   const s7 = await tick(); assert.equal(r.conn.bhCalls, 7, "healthy again: a fresh blockhash per tick as before"); assert.equal(s7.error, undefined);
+});
+
+// ---- what the package says, and what of it goes on chain
+const entry = (raw: Buffer) => { const d = Buffer.from(VersionedTransaction.deserialize(raw).message.compiledInstructions[0]!.data); return { price: d.readBigUInt64LE(40), conf: d.readBigUInt64LE(48), pubTime: Number(d.readBigUInt64LE(56)) }; };
+test("no price from the package: nothing is posted; a price too small or too big for the feed's unit is none either", async () => {
+  for (const x of [undefined, 1e-9, 1e30, NaN]) { const r = rig({ prices: pricesOf(() => (x === undefined ? undefined : said(r.now.ms, x, 1, 0))) }); await r.pusher.init(); assert.equal((await r.pusher.tick()).skipped.M0, "no_price", `${x}`); assert.equal(r.conn.sent.length, 0); }
+});
+test("the doubt that is posted is half the range of the looks, and never more than the program takes", async () => {
+  const r = rig({ setOver: 20n, prices: pricesOf(() => said(r.now.ms, 100, 1, 5)) }); await r.pusher.init(); await r.pusher.tick(); assert.deepEqual(entry(r.conn.sent[0]!), { price: 100_000_000n, conf: 200_000n, pubTime: T0 / 1000 - 1 });
+});
+test("a price that tripled is posted as it is: the program walks to it", async () => {
+  let px = 100; const r = rig({ prices: pricesOf(() => said(r.now.ms, px, 1, 0)) }); await r.pusher.init(); await r.pusher.tick(); px = 300; r.now.ms += 10_000; await r.pusher.tick(); assert.equal(entry(r.conn.sent[1]!).price, 300_000_000n);
+});
+test("a feed that never had a price takes the first single reading; one that had waits for the mean", async () => {
+  const of = (aggCount: bigint) => { const r = rig({ feedOver: () => ({ aggCount }), prices: pricesOf(() => undefined, () => ({ px: 7, at: r.now.ms - 500 })) }); return r; };
+  const young = of(0n); await young.pusher.init(); assert.equal(young.pusher.waits("M0"), false, "nothing is read yet"); await young.pusher.tick(); assert.equal(entry(young.conn.sent[0]!).price, 7_000_000n); assert.equal(young.pusher.waits("M0"), false, "sent, not landed: no second one");
+  const old = of(1n); await old.pusher.init(); assert.equal((await old.pusher.tick()).skipped.M0, "no_price"); assert.equal(old.pusher.waits("M0"), false);
+});
+test("a price of 28 s ago would be too old when it lands (30 s): it is not posted", async () => { for (const [age, want] of [[26, undefined], [28, "too_old"]] as const) { const r = rig({ prices: pricesOf(() => said(r.now.ms, 100, age)) }); await r.pusher.init(); assert.equal((await r.pusher.tick()).skipped.M0, want, `${age} s`); } });
+test("the chain's clock is behind ours or ahead: a post is as old as its price by the chain's clock, never from its future, and never before our last one", async () => {
+  for (const off of [-20, -1, 0, 1, 12, 60]) {
+    const r = rig(); r.conn.chain = () => r.now.ms / 1000 - off; await r.pusher.init();
+    let was = 0; for (let i = 0; i < 5; i++) { await r.pusher.tick(); const e = entry(r.conn.sent.at(-1)!), chain = r.conn.chain(); assert.ok(e.pubTime <= chain && e.pubTime >= chain - 3 && e.pubTime >= was, `${off}: ${e.pubTime} at ${chain}`); was = e.pubTime; r.now.ms += 10_000; }
+    assert.equal(r.conn.sent.length, 5); assert.equal(r.pusher.health.clockBehindSec, off); assert.equal(r.logs.some((l) => l.includes("kind=clock_apart")), Math.abs(off) > 10, `${off}`);
+  }
+  // the chain's clock stands still for 9 s, then goes on
+  assert.equal(postTime(1_000, 9, 995n), 995n, "our last post may stand"); assert.equal(postTime(1_000, 9, 1_001n), 991n, "not when it says more than the price does"); assert.equal(postTime(1_000.9, 0), 1_000n);
+});
+test("isDue: first, moved, heartbeat", () => {
+  const p = { moveBps: 40, heartbeatSec: 8 }, last = { price: 10_000n, atSec: 100 }; assert.equal(isDue(p, 1n, undefined, 0).why, "first");
+  assert.equal(isDue(p, 10_040n, last, 101).due, false); assert.equal(isDue(p, 10_041n, last, 101).why, "move"); assert.equal(isDue(p, 9_959n, last, 101).why, "move"); assert.equal(isDue(p, 10_000n, last, 107).due, false); assert.equal(isDue(p, 10_000n, last, 108).why, "heartbeat");
+});
+test("beats that are asked for while one runs wait for its end, and none is lost", async () => {
+  const r = rig(); await r.pusher.init(); let at = 0, most = 0; const read = r.conn.getMultipleAccountsInfoAndContext.bind(r.conn); r.conn.getMultipleAccountsInfoAndContext = async (k) => { most = Math.max(most, ++at); await new Promise((ok) => setTimeout(ok, 5)); at--; return read(k); };
+  await Promise.all([r.pusher.tick(), r.pusher.tick(), r.pusher.tick()]); assert.equal(most, 1); assert.equal(r.pusher.health.ticks, 3); assert.equal(r.conn.sent.length, 1);
+});
+test("a node that quotes the address it was asked at, with the key in it: no log line, no health and no archive has any of it", async () => {
+  for (const key of ["ab12", "k9x2short", "A".repeat(80), "SECRET-with.dots_and-dashes"]) for (const [i, said2] of [`401 bad key ${key}`, `${key}`, `Error: 429 ${key}: slow down`, `fetch https://x/?api-key=${key} failed`].entries()) {
+    const r = rig(); await r.pusher.init(); r.conn.sendRawTransaction = async () => { throw Object.assign(new Error(said2), i === 1 ? { code: key, cause: { code: key } } : {}); }; await r.pusher.tick(); r.conn.getMultipleAccountsInfoAndContext = async () => { throw new Error(said2); }; await r.pusher.tick(); r.conn.getLatestBlockhash = async () => { throw new Error(said2); };
+    const all = r.logs.join("\n") + fs.readFileSync(path.join(r.dir, "health.json"), "utf8"); assert.match(all, /stage=post/); assert.match(all, /stage=tick/); assert.ok(!all.includes(key), all);
+  }
 });

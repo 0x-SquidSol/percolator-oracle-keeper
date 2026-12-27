@@ -1,4 +1,5 @@
 /** RPC endpoints with the genesis fail-closed rule of lean-pyth-pusher.ts: every endpoint (primary and fallbacks, at start and before each switch) must report the expected devnet genesis; mainnet is refused outright. */
+import { Said } from "./log.ts";
 import { Connection, type AccountInfo, type Commitment, type PublicKey, type SignatureStatus } from "@solana/web3.js";
 import { GENESIS_HASH } from "../../rpc-failover.ts";
 
@@ -16,14 +17,14 @@ export const MAINNET_GENESIS = GENESIS_HASH.mainnet, DEVNET_GENESIS = GENESIS_HA
 /** the genesis hash this run must see: devnet unless overridden (a local validator); mainnet is never accepted */
 export function expectedGenesis(override?: string): string {
   const g = (override ?? "").trim() || DEVNET_GENESIS;
-  if (g === MAINNET_GENESIS) throw new Error("refusing to run on mainnet");
+  if (g === MAINNET_GENESIS) throw new Said("refusing to run on mainnet");
   return g;
 }
 
 export class EndpointRing implements PusherConn {
   private i = 0; private fails = 0; private conns: PusherConn[];
   constructor(private urls: string[], private expected: string, private getGenesis: (url: string) => Promise<string>, private make: (url: string) => PusherConn = (u) => new Connection(u, { commitment: "confirmed", disableRetryOnRateLimit: true }), private log: (l: string) => void = () => {}, private sleep: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms))) {
-    if (!urls.length) throw new Error("no rpc endpoint");
+    if (!urls.length) throw new Said("no rpc endpoint");
     this.conns = urls.map((u) => this.make(u));
   }
   /** a wrong genesis is final; an unreachable / rate-limited endpoint is retried `attempts` times (free RPCs answer 429 when several pushers start together) */
@@ -34,7 +35,7 @@ export class EndpointRing implements PusherConn {
   }
   /** every endpoint must report the expected genesis (fail closed) */
   async verifyAll(): Promise<void> {
-    for (let i = 0; i < this.urls.length; i++) if (!(await this.genesisOk(i, 6))) throw new Error(`refusing to run: rpc endpoint #${i} does not report the expected devnet genesis (or is unreachable)`);
+    for (let i = 0; i < this.urls.length; i++) if (!(await this.genesisOk(i, 6))) throw new Said(`refusing to run: rpc endpoint #${i} does not report the expected devnet genesis (or is unreachable)`);
   }
   get index() { return this.i; }
   private async call<T>(f: (c: PusherConn) => Promise<T>): Promise<T> {

@@ -2,6 +2,7 @@
  * Address lookup table for the pusher's own Post transactions (set + every feed), created / extended ONCE at startup, devnet only (the entry point has
  * already refused any other genesis). Each pusher owns its table (authority = its key), so no coordination is needed. The address is kept in a small file.
  */
+import { errText, Said } from "./log.ts";
 import * as fs from "node:fs";
 import { AddressLookupTableAccount, AddressLookupTableProgram, Keypair, PublicKey, type Commitment, type TransactionInstruction } from "@solana/web3.js";
 
@@ -51,7 +52,7 @@ export async function ensureLut(o: EnsureLutOpts): Promise<AddressLookupTableAcc
   const attempts = 8;
   const tryN = async <T>(what: string, f: (attempt: number) => Promise<T>): Promise<T> => {
     for (let a = 1; ; a++) {
-      try { return await f(a); } catch (e) { if (a >= attempts) throw e; o.log(`PFP LUT retry step=${what} attempt=${a} err=${String((e as Error)?.message ?? e).split("\n")[0]!.slice(0, 100)}`); await sleep(Math.min(1000 * a, 8000)); }
+      try { return await f(a); } catch (e) { if (a >= attempts) throw e; o.log(`PFP LUT retry step=${what} attempt=${a} err=${errText(e)}`); await sleep(Math.min(1000 * a, 8000)); }
     }
   };
   let address: PublicKey, rest: TransactionInstruction[][];
@@ -70,7 +71,7 @@ export async function ensureLut(o: EnsureLutOpts): Promise<AddressLookupTableAcc
     if (acct && !lutMissing(acct.state.addresses, want).length && (await o.conn.getSlot("confirmed")) > acct.state.lastExtendedSlot) { o.log(`PFP LUT ready address=${address.toBase58()} entries=${acct.state.addresses.length}`); return acct; }
     await sleep(500);
   }
-  throw new Error("lookup table did not become active in time");
+  throw new Said("lookup table did not become active in time");
 }
 
 /**
@@ -85,7 +86,7 @@ export function lutKeeper(o: Omit<EnsureLutOpts, "want" | "keepOnReadError">, in
       const want = latest; latest = null;
       if (current && !lutMissing(current.state.addresses, want).length) continue;
       try { const l = await ensureLut({ ...o, want, keepOnReadError: true }); if (l) { current = l; apply(l); } }
-      catch (e) { o.log(`PFP LUT update failed err=${String((e as Error)?.message ?? e).split("\n")[0]!.slice(0, 120)}`); }
+      catch (e) { o.log(`PFP LUT update failed err=${errText(e)}`); }
     }
     running = null;
   };

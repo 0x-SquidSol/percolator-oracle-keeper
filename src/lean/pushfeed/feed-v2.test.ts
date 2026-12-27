@@ -10,7 +10,7 @@ import { parseConfig } from "./config.ts";
 import { deriveRoot, ROOT_SIZE } from "./client.ts";
 import { parseAnyFeed, PFR2, V1_SIZE, V2_SIZE } from "./feed.ts";
 import { loadPolicy, policyHashOf } from "./policy.ts";
-import { PushFeedPusher, type Hub } from "./pusher.ts";
+import { PushFeedPusher } from "./pusher.ts";
 import { PROG, SET, feedAccount, setAccount, type FeedOpts } from "./testkit.ts";
 import { expandUserPolicy, memoText, type FeedEvent } from "./user-policy.ts";
 import { AWAKE_SEC, MARKET_CHECK_MS, MISSES_ALLOWED, UserFeeds, feedLogAddress, type FeedConn } from "./user-feeds.ts";
@@ -22,30 +22,10 @@ const v2 = (o: FeedOpts, lim = 0n, cap = 0n): AccountInfo<Buffer> => {
 };
 
 test("both layouts are read; what is neither is refused", () => {
-  const h = Buffer.alloc(32, 7), one = parseAnyFeed(feedAccount({ policyHash: h, price: 5n }).data)!, two = parseAnyFeed(v2({ policyHash: h, price: 5n }, 4n, 9n).data)!;
+  const h = Buffer.alloc(32, 7), one = parseAnyFeed(feedAccount({ v1: true, policyHash: h, price: 5n }).data)!, two = parseAnyFeed(v2({ policyHash: h, price: 5n }, 4n, 9n).data)!;
   assert.equal(one.price, 5n); assert.equal(one.limited, undefined); assert.equal(two.price, 5n); assert.deepEqual(two.limited, { price: 4n, slot: 0n, capUsd: 9n }); assert.ok(two.policyHash.equals(h));
   assert.equal(parseAnyFeed(Buffer.alloc(V2_SIZE)), null, "576 bytes without the magic"); const half = Buffer.from(v2({ policyHash: h }).data); half.writeUInt32LE(0, 32); assert.equal(parseAnyFeed(half), null, "only one of its two marks"); assert.equal(parseAnyFeed(v2({ policyHash: h }).data.subarray(0, V1_SIZE)), null, "a cut v2"); assert.equal(parseAnyFeed(Buffer.alloc(100)), null);
 });
-
-/** one tick of a pusher on a feed whose last price was 100, while the sources say 300 */
-async function posted(make: (o: FeedOpts) => AccountInfo<Buffer>): Promise<{ price: bigint; asked: number }> {
-  const kp = Keypair.generate(), T0 = 1_800_000_000_000, sent: Buffer[] = []; let asked = 0;
-  const lp = loadPolicy({ market: "TKN", feed: Keypair.generate().publicKey.toBase58(), class: "longtail", unitExp: -6, maxSpreadBps: 200, minSources: 2, moveBps: 0, heartbeatSec: 1, maxMovePerMinBps: 1_000, sources: [{ kind: "fixed", price: 300, maxAgeSec: 10 }, { kind: "fixed", price: 300.3, maxAgeSec: 10 }] });
-  const accounts = new Map([[SET.toBase58(), setAccount({ keys: [{ key: kp.publicKey }] })], [lp.policy.feed, make({ policyHash: lp.hash, price: 100_000_000n, publishSlot: 990n })]]);
-  const conn: PusherConn = {
-    async getMultipleAccountsInfoAndContext(keys) { return { context: { slot: 1_000 }, value: keys.map((k) => accounts.get(k.toBase58()) ?? null) }; }, async getBalance() { return 2e9; },
-    async getLatestBlockhash() { return { blockhash: "11111111111111111111111111111111", lastValidBlockHeight: 9, slot: 1_000 }; }, async sendRawTransaction(raw) { sent.push(Buffer.from(raw)); return "s".repeat(88); }, async getSignatureStatuses(s) { return { value: s.map(() => null) }; },
-  };
-  const hub: Hub = { async fetch(ps) { return { obs: new Map(ps.map((p) => [p.market, [300, 300].map((price, i) => ({ kind: "fixed", id: `f${i}`, maxAgeSec: 10, price, time: T0 / 1000 - 1 }))])), kinds: new Map() }; } };
-  const p = new PushFeedPusher({ conn, programId: PROG, set: SET, payer: kp, policies: [lp], hub, live: true, log: () => {}, now: () => T0, history: async () => { asked++; return undefined; } });
-  await p.init(); const t = await p.tick(); assert.equal(t.error, undefined); assert.equal(sent.length, 1, JSON.stringify(t.skipped));
-  const ix = VersionedTransaction.deserialize(sent[0]!).message.compiledInstructions[0]!; return { price: Buffer.from(ix.data).readBigUInt64LE(40), asked };
-}
-test("a price that tripled: on a v2 feed the pusher says so, on a v1 feed it limits itself", async () => {
-  assert.equal((await posted((o) => v2(o, 100_000_000n))).price, 300_000_000n);
-  const old = (await posted((o) => feedAccount(o))).price; assert.ok(old > 100_000_000n && old <= 103_000_000n, `${old}`);
-});
-test("after a pause a v2 feed needs no memory of its last price", async () => { const r = await posted((o) => v2({ ...o, price: 0n, publishSlot: 0n }, 100_000_000n)); assert.equal(r.price, 300_000_000n); assert.equal(r.asked, 0); });
 
 // ---- user feeds through FeedRelay: the relay and the market of the captured launch, with the source changed to a PushFeed
 const RELAY = new PublicKey(account("relay").owner), CORE = new PublicKey(account("market").owner), ADMIN = Keypair.generate().publicKey, T0 = 1_800_000_000;
@@ -76,6 +56,6 @@ test("a relay of another source type, version, Core or feed program, and a marke
   const w = world(), m = w.accounts.get(keyOfAccount("market").toBase58())!, pda = deriveRelayPda(RELAY, keyOfAccount("relay"))[0]; Keypair.generate().publicKey.toBuffer().copy(m.data, m.data.indexOf(pda.toBuffer())); assert.deepEqual(await w.later(), [], "oracle");
 });
 test("settings: PFP_RELAY_PROGRAM replaces the adapter", () => {
-  const env = { PFP_RPC_URL: "http://127.0.0.1:1", PFP_KEYPAIR: "k", PFP_PROGRAM_ID: "p", PFP_SET: "s", PFP_POLICY_DIR: "d", PFP_USER_FEEDS: "1", PFP_CORE_PROGRAM: "c" };
-  assert.throws(() => parseConfig(env, []), /PFP_ADAPTER_PROGRAM/); assert.equal(parseConfig({ ...env, PFP_RELAY_PROGRAM: "r" }, []).userFeeds!.relayProgram, "r"); assert.equal(parseConfig({ ...env, PFP_ADAPTER_PROGRAM: "a" }, []).userFeeds!.relayProgram, undefined);
+  const env = { PFP_RPC_URL: "http://127.0.0.1:1", PFP_KEYPAIR: "k", PFP_PROGRAM_ID: "p", PFP_SET: "s", PFP_PROVIDERS: "f", PFP_CORE_PROGRAM: "c" };
+  assert.throws(() => parseConfig(env, []), /PFP_ADAPTER_PROGRAM/); assert.equal(parseConfig({ ...env, PFP_RELAY_PROGRAM: "r" }, []).relayProgram, "r"); assert.equal(parseConfig({ ...env, PFP_ADAPTER_PROGRAM: "a" }, []).relayProgram, undefined);
 });

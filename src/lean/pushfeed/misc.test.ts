@@ -5,13 +5,15 @@ import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
 import { spawn } from "node:child_process";
-import { Keypair, PublicKey, type AccountInfo } from "@solana/web3.js";
+import { Keypair, PublicKey, SYSVAR_CLOCK_PUBKEY, type AccountInfo } from "@solana/web3.js";
 import { DEVNET_GENESIS, EndpointRing, MAINNET_GENESIS, expectedGenesis, type PusherConn } from "./endpoints.ts";
-import { parseConfig, readHermesKey, secretsOf } from "./config.ts";
+import { parseConfig } from "./config.ts";
 import { chunk, ensureLut, LUT_EXTEND_CHUNK, lutMissing, lutPlan } from "./lut.ts";
-import { makeMasker, pfp } from "./log.ts";
-import { feedAccount, setAccount, PROG, SET } from "./testkit.ts";
+import { errText, pfp, Said } from "./log.ts";
+import { clockAccount, feedAccount, setAccount, PROG, SET } from "./testkit.ts";
 import { loadPolicy } from "./policy.ts";
+import { expandUserPolicy, type FeedEvent } from "./user-policy.ts";
+import { fakeProvider, pumpPools } from "../price/testkit.ts";
 
 const ROOT = path.join(import.meta.dirname, "..", "..", "..");
 
@@ -55,48 +57,18 @@ test("failover: switches only after 2 failures AND only to an endpoint that repo
   assert.equal(ring.index, 1); assert.ok(logs.some((l) => l.startsWith("PFP RPC no-switch")));
 });
 
-test("config: required env, flags, https-only data URLs, mainnet genesis override refused, keyed Jupiter uses api.jup.ag", () => {
-  const base = { PFP_RPC_URL: "https://devnet.example", PFP_KEYPAIR: "/k.json", PFP_PROGRAM_ID: "p", PFP_SET: "s", PFP_POLICY_DIR: "/p" };
-  const c = parseConfig(base, []);
-  assert.equal(c.live, false); assert.equal(c.tickMs, 2000); assert.equal(c.jupiter.url, "https://lite-api.jup.ag"); assert.equal(c.coingecko.url, "https://api.coingecko.com");
-  assert.equal(parseConfig(base, ["--live"]).live, true);
-  assert.throws(() => parseConfig(base, ["--yolo"]), /unknown argument/);
-  assert.throws(() => parseConfig({ ...base, PFP_POLICY_DIR: "" }, []), /PFP_POLICY_DIR is required/);
-  assert.throws(() => parseConfig({ ...base, PFP_RPC_URL: "" }, []), /PFP_RPC_URL is required/);
-  assert.throws(() => parseConfig({ ...base, HERMES_URL: "http://h" }, []), /must be https/);
-  assert.throws(() => parseConfig({ ...base, PFP_EXPECT_GENESIS: MAINNET_GENESIS }, []), /mainnet/);
-  assert.throws(() => parseConfig({ ...base, PFP_TICK_MS: "10" }, []), /PFP_TICK_MS/);
-  const k = parseConfig({ ...base, JUPITER_API_KEY: "jk-12345678", COINGECKO_API_KEY: "cg-12345678", COINGECKO_PLAN: "pro" }, [], "hermes-key-123");
-  assert.equal(k.jupiter.url, "https://api.jup.ag"); assert.equal(k.coingecko.url, "https://pro-api.coingecko.com");
-  assert.deepEqual(secretsOf(k).sort(), ["cg-12345678", "hermes-key-123", "jk-12345678"]);
+test("config: what is required, flags, mainnet genesis refused, limits", () => {
+  const base = { PFP_RPC_URL: "https://devnet.example", PFP_KEYPAIR: "/k.json", PFP_PROGRAM_ID: "p", PFP_SET: "s", PFP_PROVIDERS: "/p.json", PFP_CORE_PROGRAM: "c", PFP_RELAY_PROGRAM: "r" };
+  const c = parseConfig(base, []); assert.equal(c.live, false); assert.equal(c.tickMs, 10_000); assert.equal(c.feedsEveryMs, 3_000); assert.equal(parseConfig(base, ["--live"]).live, true); assert.throws(() => parseConfig(base, ["--yolo"]), /unknown argument/);
+  for (const k of ["PFP_PROVIDERS", "PFP_RPC_URL", "PFP_SET", "PFP_CORE_PROGRAM"]) assert.throws(() => parseConfig({ ...base, [k]: "" }, []), new RegExp(`${k} is required`));
+  assert.throws(() => parseConfig({ ...base, PFP_EXPECT_GENESIS: MAINNET_GENESIS }, []), /mainnet/); assert.throws(() => parseConfig({ ...base, PFP_TICK_MS: "10" }, []), /PFP_TICK_MS/);
+  assert.deepEqual([c.maxTokens, c.firstFeeds, c.publicFile], [undefined, [], undefined]); const [a, b] = [SET.toBase58(), Keypair.generate().publicKey.toBase58()], d = parseConfig({ ...base, PFP_MAX_TOKENS: "28", PFP_FIRST_FEEDS: `${a}, ${b}\n${a}`, PFP_PUBLIC_FILE: "/t.json" }, []); assert.deepEqual([d.maxTokens, d.firstFeeds, d.publicFile], [28, [a, b], "/t.json"]);
+  for (const x of ["0", "201", "many"]) assert.throws(() => parseConfig({ ...base, PFP_MAX_TOKENS: x }, []), /PFP_MAX_TOKENS/); assert.throws(() => parseConfig({ ...base, PFP_FIRST_FEEDS: "PENGU" }, []), /PFP_FIRST_FEEDS/);
+  const l = parseConfig({ ...base, PFP_USER_FEEDS_COPY: "/c.json" }, ["--list", "/l.json"]); assert.deepEqual([l.list, l.feedsCopy, l.live, c.list, c.feedsCopy], ["/l.json", "/c.json", false, undefined, undefined]); for (const a of [["--list"], ["--live", "--list", "/l.json"], ["--list", "/l.json", "--live"]]) assert.throws(() => parseConfig(base, a), /stands alone/);
 });
-test("RPC URL keys are secrets: path segment and query value (council pushfeed-addon-r1 note)", () => {
-  const base = { PFP_KEYPAIR: "/k.json", PFP_PROGRAM_ID: "p", PFP_SET: "s", PFP_POLICY_DIR: "/p" };
-  const c = parseConfig({ ...base, PFP_RPC_URL: "https://rpc.example/k9x2short", PFP_RPC_FALLBACKS: "https://rpc2.example/?token=abcd1234", PFP_POOL_RPC_URL: "https://m.example/v2/0123456789abcdef" }, []);
-  assert.deepEqual(secretsOf(c).sort(), ["0123456789abcdef", "abcd1234", "k9x2short"]);
-  const g = parseConfig({ ...base, PFP_RPC_URL: "http://127.0.0.1:8821/pushfeed" }, []);
-  assert.deepEqual(secretsOf(g), []);
-  const h = parseConfig({ ...base, PFP_RPC_URL: "https://user:pa55word99@k3y4host9x.rpc.example/a%2Fb%zz/v1%3Dtok3n123?x=1" }, []);
-  const sec = secretsOf(h);
-  for (const want of ["pa55word99", "k3y4host9x", "v1%3Dtok3n123", "v1=tok3n123"]) assert.ok(sec.includes(want), `${want} in ${sec}`);
-  const { mask, addSecret } = makeMasker(); sec.forEach(addSecret);
-  assert.equal(mask("fetch failed https://user:pa55word99@k3y4host9x.rpc.example/v1%3Dtok3n123"), "fetch failed https://user:***@***.rpc.example/***");
-  const up = secretsOf(parseConfig({ ...base, PFP_RPC_URL: "https://K3Y4HOST9X.rpc.example/" }, []));
-  assert.ok(up.includes("K3Y4HOST9X") && up.includes("k3y4host9x"), `${up}`);
-});
-test("hermes key order: keychain > key file > env; none = keyless", () => {
-  const kc = (s: string, a: string) => `kc:${s}:${a}`;
-  assert.equal(readHermesKey({ HERMES_KEYCHAIN_SERVICE: "svc", HERMES_API_KEY: "env" }, kc), "kc:svc:percolator");
-  assert.equal(readHermesKey({ HERMES_KEYCHAIN_SERVICE: "svc", HERMES_KEYCHAIN_ACCOUNT: "me" }, kc), "kc:svc:me");
-  assert.equal(readHermesKey({ HERMES_API_KEY: "env-key-value" }, kc), "env-key-value");
-  assert.equal(readHermesKey({}, kc), undefined);
-  const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "pfp-k-")), "k"); fs.writeFileSync(f, "file-key-value\nsecond\n", { mode: 0o600 });
-  assert.equal(readHermesKey({ HERMES_KEY_FILE: f, HERMES_API_KEY: "env" }, kc), "file-key-value");
-});
-test("masking: registered keys, Bearer tokens, api-key query/header values and long URL path tokens never reach a log line", () => {
-  const m = makeMasker(); m.addSecret("SUPERSECRETKEY");
-  const out = m.mask("fail SUPERSECRETKEY Authorization: Bearer abc.def-123 https://rpc.example/ABCDEFGHIJKLMNOPQRSTUVWXYZ0123 ?api-key=zzz x-cg-demo-api-key: CGKEY99");
-  for (const s of ["SUPERSECRETKEY", "abc.def-123", "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123", "zzz", "CGKEY99"]) assert.ok(!out.includes(s), `${s} leaked: ${out}`);
+test("of somebody else's error only a number is told, or node's own word for a connection that failed", () => {
+  const cause = (code: unknown) => Object.assign(new Error("fetch failed"), { cause: { code } });
+  for (const [e, want] of [[new Said("our own words"), "our own words"], [new Error("429 Too Many: key abc"), "error 429"], [new Error("failed to get recent blockhash: Error: 503 : at https://x/KEY"), "error 503"], [Object.assign(new Error("KEY"), { code: -32005 }), "error -32005"], [Object.assign(new Error("KEY"), { code: "KEY" }), "error without a number"], [cause("ECONNREFUSED"), "error ECONNREFUSED"], [cause("SECRET"), "error without a number"], ["KEY", "error without a number"], [undefined, "error without a number"]] as const) assert.equal(errText(e), want);
   assert.equal(pfp("SKIP", { market: "A", detail: "has space", n: 3n, u: undefined }), 'PFP SKIP market=A detail="has space" n=3');
 });
 
@@ -168,50 +140,51 @@ function runEntry(env: Record<string, string>, args: string[]): Promise<{ code: 
     p.on("close", (code) => { clearTimeout(t); resolve({ code, out }); });
   });
 }
-function entryFixture() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pfp-e2e-"));
-  const kp = Keypair.generate(), keyFile = path.join(dir, "key.json"); fs.writeFileSync(keyFile, JSON.stringify([...kp.secretKey]), { mode: 0o600 });
-  const pdir = path.join(dir, "policies"); fs.mkdirSync(pdir);
-  const pol = loadPolicy({ market: "FIX-USD", feed: Keypair.generate().publicKey.toBase58(), class: "major", unitExp: -6, maxSpreadBps: 100, minSources: 2, moveBps: 10, heartbeatSec: 8, sources: [{ kind: "fixed", price: 50, maxAgeSec: 10 }, { kind: "fixed", price: 50.1, maxAgeSec: 10 }] });
-  fs.writeFileSync(path.join(pdir, "FIX-USD.json"), JSON.stringify(pol.policy));
-  const accounts = new Map<string, AccountInfo<Buffer>>([[SET.toBase58(), setAccount({ keys: [{ key: Keypair.generate().publicKey }, { key: kp.publicKey }, { key: Keypair.generate().publicKey }] })], [pol.policy.feed, feedAccount({ policyHash: pol.hash })]]);
-  const env = (rpc: string) => ({ PFP_RPC_URL: rpc, PFP_KEYPAIR: keyFile, PFP_PROGRAM_ID: PROG.toBase58(), PFP_SET: SET.toBase58(), PFP_POLICY_DIR: pdir, PFP_ALLOW_FIXED: "1", PFP_HEALTH_FILE: path.join(dir, "h.json"), PFP_LUT_FILE: path.join(dir, "lut.json") });
-  return { dir, kp, accounts, env, pol };
+async function entryFixture() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pfp-e2e-")), file = (n: string, v: string) => { const f = path.join(dir, n); fs.writeFileSync(f, v, { mode: 0o600 }); return f; }, mint = Keypair.generate().publicKey.toBase58(), pools = pumpPools([{ mint, usd: 0.05 }]);
+  const kp = Keypair.generate(), ev: FeedEvent = { pf: 1, op: "feed", f: Keypair.generate().publicKey.toBase58(), m: mint, s: "FIX", d: 6, u: -9, p: [["ps", pools.at[0]!, "SOL"]], t: "thin", g: [] }, pol = loadPolicy(expandUserPolicy(ev));
+  const accounts = new Map<string, AccountInfo<Buffer>>([[SYSVAR_CLOCK_PUBKEY.toBase58(), clockAccount(Date.now() / 1000)], [SET.toBase58(), setAccount({ keys: [{ key: Keypair.generate().publicKey }, { key: kp.publicKey }, { key: Keypair.generate().publicKey }], confCapBps: 100n })], [ev.f, feedAccount({ policyHash: pol.hash, unitExp: -9, aggCount: 1n })]]);
+  const nodes = await Promise.all(KEYS.map((k) => fakeProvider(pools.accounts, k))), now = Math.floor(Date.now() / 1000), feedsFile = file("feeds.json", JSON.stringify({ v: 1, program: PROG.toBase58(), set: SET.toBase58(), cursor: "done", feeds: [{ event: ev, createdAt: now }], pending: [], wakes: [], used: [], places: [ev.f], nextWalkAt: now + 3_600 }));
+  const env = (rpc: string) => ({ PFP_RPC_URL: rpc, PFP_KEYPAIR: file("key.json", JSON.stringify([...kp.secretKey])), PFP_PROGRAM_ID: PROG.toBase58(), PFP_SET: SET.toBase58(), PFP_RELAY_PROGRAM: PROG.toBase58(), PFP_CORE_PROGRAM: PROG.toBase58(), PFP_USER_FEEDS_STATE: feedsFile, PFP_HEALTH_FILE: path.join(dir, "h.json"), PFP_LUT_FILE: path.join(dir, "lut.json"),
+    PFP_PROVIDERS: file("providers.json", JSON.stringify(nodes.map((n, i) => ({ url: n.url, header: "x-api-key", keyFile: file(`k${i}`, KEYS[i]!) })))) });
+  return { dir, kp, accounts, env, pol, nodes, close: () => nodes.forEach((n) => n.close()) };
 }
+const KEYS = ["ab12", "k9x2short", "SECRET-with.dots_and-dashes"];
 test("entry: an RPC that reports the MAINNET genesis is refused before anything else happens (exit != 0, no account read)", async () => {
-  const f = entryFixture(), rpc = fakeRpc(MAINNET_GENESIS, f.accounts); const url = await rpc.listen();
+  const f = await entryFixture(), rpc = fakeRpc(MAINNET_GENESIS, f.accounts); const url = await rpc.listen();
   try {
     const r = await runEntry(f.env(url), ["--once"]);
     assert.notEqual(r.code, 0); assert.match(r.out, /refusing to run/);
     assert.deepEqual([...new Set(rpc.seen)], ["getGenesisHash"]);
     assert.ok(!r.out.includes(Buffer.from(f.kp.secretKey).toString("base64")));
-  } finally { rpc.server.close(); }
+  } finally { rpc.server.close(); f.close(); }
 });
 test("entry: a fallback endpoint on mainnet refuses the run even when the primary is devnet", async () => {
-  const f = entryFixture(), good = fakeRpc(DEVNET_GENESIS, f.accounts), bad = fakeRpc(MAINNET_GENESIS, f.accounts);
+  const f = await entryFixture(), good = fakeRpc(DEVNET_GENESIS, f.accounts), bad = fakeRpc(MAINNET_GENESIS, f.accounts);
   const [u1, u2] = [await good.listen(), await bad.listen()];
   try {
     const r = await runEntry({ ...f.env(u1), PFP_RPC_FALLBACKS: u2 }, ["--once"]);
     assert.notEqual(r.code, 0); assert.match(r.out, /endpoint #1/);
-  } finally { good.server.close(); bad.server.close(); }
+  } finally { good.server.close(); bad.server.close(); f.close(); }
 });
 test("entry: refuses to start when its key is not in the set", async () => {
-  const f = entryFixture(); f.accounts.set(SET.toBase58(), setAccount({ keys: [{ key: Keypair.generate().publicKey }] }));
+  const f = await entryFixture(); f.accounts.set(SET.toBase58(), setAccount({ keys: [{ key: Keypair.generate().publicKey }] }));
   const rpc = fakeRpc(DEVNET_GENESIS, f.accounts), url = await rpc.listen();
   try { const r = await runEntry(f.env(url), ["--once"]); assert.notEqual(r.code, 0); assert.match(r.out, /not a live key in the set/); assert.ok(!rpc.seen.includes("sendTransaction")); }
-  finally { rpc.server.close(); }
+  finally { rpc.server.close(); f.close(); }
 });
 test("entry dry-run (no --live): reads, prints PFP DRYRUN with the value, writes health, sends NOTHING (no sendTransaction call), creates no files besides health", async () => {
-  const f = entryFixture(), rpc = fakeRpc(DEVNET_GENESIS, f.accounts), url = await rpc.listen();
+  const f = await entryFixture(), rpc = fakeRpc(DEVNET_GENESIS, f.accounts), url = await rpc.listen();
   try {
+    f.nodes[1]!.mode = "refuses"; // and quotes its key; the third is asked for it
     const r = await runEntry(f.env(url), ["--once"]);
     assert.equal(r.code, 0, r.out);
-    assert.match(r.out, /PFP DRYRUN .*FIX-USD:50050000/);
+    assert.match(r.out, new RegExp(`PFP DRYRUN .*${f.pol.policy.market}:50000000±`)); const all = r.out + fs.readFileSync(path.join(f.dir, "h.json"), "utf8"); assert.ok(f.nodes.every((n) => n.calls > 0)); for (const k of KEYS) assert.ok(!all.includes(k), `${k} in ${all}`);
     assert.ok(!rpc.seen.includes("sendTransaction")); assert.ok(!rpc.seen.includes("getLatestBlockhash"));
     assert.ok(rpc.seen.includes("getMultipleAccounts"));
     assert.equal(JSON.parse(fs.readFileSync(path.join(f.dir, "h.json"), "utf8")).dryRun, true);
     assert.equal(fs.existsSync(path.join(f.dir, "lut.json")), false);
-  } finally { rpc.server.close(); }
+  } finally { rpc.server.close(); f.close(); }
 });
 
 import { isTransient, retryTransient } from "./rpcfetch.ts";
