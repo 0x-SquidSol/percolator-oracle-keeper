@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { PublicKey, type AccountInfo } from "@solana/web3.js";
 import type { PoolLeg, Policy } from "./policy.ts";
 import { SourceHub, DEFAULT_MIN_INTERVAL_MS } from "./sources/index.ts";
-import { cpmmSpot, decodeCpmm, decodeTokenAccount, decodeWhirlpool, budgetedPoolReader, holdMsFor, PoolReader, whirlpoolSpot, CPMM_PROGRAM, WHIRLPOOL_PROGRAM, type PoolConn } from "./sources/pool.ts";
+import { DEXES, poolSpot, cpmmSpot, decodeCpmm, decodeTokenAccount, decodeWhirlpool, budgetedPoolReader, holdMsFor, PoolReader, whirlpoolSpot, CPMM_PROGRAM, WHIRLPOOL_PROGRAM, type PoolConn } from "./sources/pool.ts";
 import { pythHermes } from "./sources/pyth-hermes.ts";
 import { jupiterV3 } from "./sources/jupiter.ts";
 import { coingecko } from "./sources/coingecko.ts";
@@ -117,8 +117,8 @@ test("TWAP after a hole in the reads: the price from before it does not fill the
   assert.match(String(await read(woken, 2_000)), /window 0\.0s of 20s/);
   assert.match(String(await read(woken + 5_000, 2_000)), /window 5\.0s of 20s/);
   const ok = await read(woken + 10_000, 2_000); assert.ok(!(ok instanceof Error)); assert.ok(Math.abs(ok.price / 2_000 - 1) < 1e-6, "only what was read since");
-  // a round now and then (up to 30 s apart at a window of 20) still gives a price
-  assert.ok(!((await read(woken + 40_000, 2_000)) instanceof Error)); assert.ok((await read(woken + 71_000, 2_000)) instanceof Error);
+  // a late round (15 s) still gives a price; after 30 s the one from before the hole is not posted as if it were new: 1.5 ticks is how long it may stand
+  assert.ok(!((await read(woken + 25_000, 2_000)) instanceof Error)); assert.ok((await read(woken + 55_000, 9_000)) instanceof Error); assert.ok(!((await read(woken + 65_000, 9_000)) instanceof Error) && Math.abs(((await read(woken + 70_000, 9_000)) as any).price / 9_000 - 1) < 1e-6);
 });
 
 test("TWAP on a 30 s grid: every tick has a price although the window is 20 s, with user feeds (one late tick) and without (as it always was)", async () => {
@@ -209,4 +209,10 @@ test("fixed source is refused unless allowed (tests only)", async () => {
   const hub = new SourceHub(ctxWith(fetch, { allowFixed: false }));
   const r = await hub.fetch([pol("A", [{ kind: "fixed", price: 1, maxAgeSec: 5 }, { kind: "fixed", price: 2, maxAgeSec: 5 }])]);
   assert.match(r.obs.get("A")![0]!.err!, /not allowed/);
+});
+
+test("a pool with concentrated liquidity: only what lies at its price counts, whatever its vaults hold, and one with nothing there has no price", () => {
+  const v = DEXES["orca-whirlpool"].view(buf("orca_sol_usdc")), p = decodeWhirlpool(buf("orca_sol_usdc")), sqrt = Number(p.sqrtPrice) / 2 ** 64, [a, b] = v.depth!;
+  assert.ok(Math.abs(Number(a) / (Number(p.liquidity) / sqrt) - 1) < 1e-6); assert.ok(Math.abs(Number(b) / (Number(p.liquidity) * sqrt) - 1) < 1e-6); assert.ok(Math.abs(Number(b) / Number(a) / v.raw! - 1) < 1e-6, "both sides are worth the same at the price"); assert.equal(v.dry, false);
+  assert.ok(poolSpot(v, solUsdc) > 0); assert.throws(() => poolSpot({ ...v, dry: true }, solUsdc), /has no liquidity at its price/);
 });

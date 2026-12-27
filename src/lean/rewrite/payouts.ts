@@ -21,6 +21,7 @@ const ENDED_MS = 30_000, /** markets whose token accounts are read in one round 
 /** what is fixed for a market. `to`: the protocol, the creator, the buffer, each as [token account, its owner] */
 interface Way { split: PublicKey; mint: PublicKey; to: [PublicKey, PublicKey][] }
 
+
 export class Payouts {
   readonly stats = { paid: 0, stuck: 0 };
   /** when the next payout of a market may be made */ private readonly nextMs = new Map<string, number>(); private readonly ways = new Map<string, Way>(); private readonly stuck = new Set<string>(); private list: Served[] = [];

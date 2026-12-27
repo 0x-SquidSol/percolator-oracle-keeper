@@ -12,6 +12,7 @@ import { parseSet } from "./client.ts";
 import { LUT_MAX, lutKeeper, type LutConn } from "./lut.ts";
 import { loadPolicy, loadPolicyDir, type LoadedPolicy } from "./policy.ts";
 import { LOOKUP_AGAIN_MS, PushFeedPusher, SEND_CONCURRENCY, type Hub } from "./pusher.ts";
+import { SourceCache } from "./sources/cache.ts";
 import { SourceHub, DEFAULT_MIN_INTERVAL_MS } from "./sources/index.ts";
 import { PROG, SET, feedAccount, setAccount } from "./testkit.ts";
 
@@ -389,4 +390,26 @@ test("move limit: when others moved the feed further than the limit within the m
   const seen = [at(100_000n, 1_000n), at(130_000n, 1_100n)];
   for (const want of [1n, 112_000n, 125_000n, 900_000n]) assert.equal(limitMove(want, seen, 1_110n, 1_000), 130_000n);
   assert.equal(limitMove(112_000n, [at(130_000n, 1_100n)], 1_110n, 1_000), 128_700n, "without the older reading: pro rata down");
+});
+
+test("Jupiter silent, through the whole pusher: it posts on for 5 minutes at the last price's edge, then stops; a restart does not make that price young; coming back 10 % higher it walks", async () => {
+  const mint = Keypair.generate().publicKey.toBase58(), id = () => Keypair.generate().publicKey.toBase58(), dir = fs.mkdtempSync(path.join(os.tmpdir(), "pfp-quiet-"));
+  const lp = loadPolicy({ ...mk("A").policy, maxMovePerMinBps: 1_000, sources: [{ kind: "pool", dex: "raydium-cpmm", pool: id(), baseMint: mint, quoteMint: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", baseDecimals: 6, quoteDecimals: 6, twapSec: 20, maxAgeSec: 15 }, { kind: "jupiter-v3", mint, maxAgeSec: 15 }] } as never);
+  const r = rig([lp]), feed = { price: 100_000_000n }, world = { pool: 100, jup: 100 as number | null }; r.state.slot = 5_000;
+  const fetchFn = (async () => (world.jup === null ? new Response("", { status: 429, headers: { "x-ratelimit-reset": String(Math.floor(r.now.ms / 1000) + 2) } }) : new Response(JSON.stringify({ [mint]: { usdPrice: world.jup } })))) as unknown as typeof fetch;
+  const start = async () => {
+    const real = new SourceHub({ fetchFn, nowMs: () => r.now.ms, timeoutMs: 1_000, hermes: { url: "https://h" }, jupiter: { url: "https://j" }, coingecko: { url: "https://c", plan: "demo" }, allowFixed: false }, DEFAULT_MIN_INTERVAL_MS, 8_000, new SourceCache(dir));
+    const hub: Hub = { async fetch(ps) { const x = await real.fetch(ps.map((p) => ({ ...p, sources: p.sources.slice(1) }))); return { ...x, obs: new Map(ps.map((p) => [p.market, [{ kind: "pool", id: "pool", maxAgeSec: 15, price: world.pool, time: Math.floor(r.now.ms / 1000) - 1 }, ...x.obs.get(p.market)!]])) }; } };
+    const p = new PushFeedPusher({ conn: r.conn, programId: PROG, set: SET, payer: r.kp, policies: [lp], hub, live: true, log: (l) => r.logs.push(l), now: () => r.now.ms }); await p.init(); return p;
+  };
+  let p = await start(); const walk: bigint[] = [];
+  const ticks = async (secs: number) => { let posts = 0; for (let t = 0; t < secs; t += 10) { r.now.ms += 10_000; r.state.slot += 25; r.accounts.set(lp.policy.feed, feedAccount({ policyHash: lp.hash, price: feed.price, publishSlot: BigInt(r.state.slot) - 25n })); const n = r.sent.length; await p.tick(); (p as unknown as { pending: Map<string, unknown> }).pending.clear(); if (r.sent.length > n) { posts++; feed.price = priceOf(r.sent.at(-1)!); walk.push(feed.price); } } return posts; };
+  assert.equal(await ticks(60), 6); assert.equal(feed.price, 100_000_000n); assert.equal(p.health.markets.A!.quietSec, 0);
+  world.jup = null; world.pool = 110; // the token moves 10 % in the moment Jupiter goes away
+  await ticks(10); assert.equal(await ticks(140), 14, "no gap"); assert.equal(feed.price, 101_500_000n); assert.ok(r.logs.some((l) => l.includes("kind=jupiter_silent market=A")), "told after a minute"); assert.equal(p.health.markets.A!.quietSec, 150);
+  p = await start(); assert.equal(await ticks(150), 15, "a restart goes on with the same last price"); assert.equal(feed.price, 101_500_000n);
+  assert.equal(await ticks(200), 0, "5 minutes are over, also for the one that started in between"); assert.match(p.health.markets.A!.lastReason ?? "", /min_sources/);
+  world.jup = 110; walk.length = 0; assert.equal(await ticks(120), 12); assert.equal(feed.price, 110_000_000n);
+  for (const f of fs.readdirSync(dir)) fs.rmSync(path.join(dir, f)); world.jup = null; r.logs.length = 0; p = await start(); assert.equal(await ticks(60), 0, "no last price to go on with"); assert.ok(!r.logs.some((l) => l.includes("jupiter_silent"))); await ticks(30); assert.ok(r.logs.some((l) => l.includes("kind=jupiter_silent market=A") && l.includes("nothing is published")), "told after a minute"); assert.equal(p.health.markets.A!.quietSec, -1); world.jup = 110; await ticks(20); r.logs.length = 0; assert.equal(await ticks(120), 12); assert.ok(!r.logs.some((l) => l.includes("jupiter_silent")));
+  let was = 101_500_000n; for (const x of walk) { assert.ok(x >= was && (x - was) * 10_000n <= was * 300n, `${was} -> ${x}`); was = x; } assert.ok(walk[5]! * 10_000n <= 101_500_000n * 11_000n, "10 % in a minute at most");
 });

@@ -16,10 +16,11 @@ Nothing in this table is part of the order of urgent work except the marks and s
 | `Outbox.dropped` | our own sends | a read from before the newest forgotten takeover decides nothing | only a node 512 slots behind |
 | `Outbox.blockedUntilMs`, `Outbox.journalError` | the disk | no takeover for 180 s after a journal that cannot be read, or while none can be written | an alarm (health code 2) |
 | `Outbox.settling` | the node | the question about our takeovers never runs twice at once, separately for ours and users' | time limit of the request |
+| `Chain.crowds` | the node, and whoever shares its limit | after a 429 the closings that were not sent yet wait for the next round | |
 | `Chain.limit`, `Chain.answers`, `Chain.refusals` | the node, and whoever shares its limit | how many requests a round may ask, so how many takeovers share a transaction | never less than 5 a round; gone after 60 s without a refusal; not less than what the node did answer |
 | `Chain.roundMs`, `Chain.left_`, `Chain.count`, `Chain.asked` | our own requests | the same: requests since the last round, left in this one, asked in the last ones | the same |
 | `Chain.slack` | the node | how long an answer is waited for, 1 to 3 times 8 s | one quick answer brings it back |
-| `Chain.bh`, `Chain.asking` | the node | the blockhash, for 20 s, up to 45 s when no new one is to be had; one question at a time | |
+| `Chain.bh`, `Chain.asking` | the node | the blockhash, for 20 s, up to 25 s when no new one is to be had; one question at a time | |
 | `Chain.own`, `Bucket.tokens`, `Bucket.atMs` | our own requests, for ours only | shared transactions in a round (2 to 10), what is not urgent, the pace | urgent work never waits for it |
 | `Keeper.stats` | the node | `roundMs`: after a round over 5 s fewer places; `rounds`: users' requests in one of four at least | |
 | `Keeper.markets`, `Keeper.slots` | the chain | the newest answer about each market; an older one is not used | |
@@ -33,6 +34,7 @@ Nothing in this table is part of the order of urgent work except the marks and s
 | `Prices.behind` | the feed | the pace: a round a second while a mark of ours follows its feed | |
 | `Prices.seen`, `Prices.fundMs` | whoever cranks | whether our last crank showed; a crank for funding once a minute | |
 | `Prices.feeds` | the feed | the feed's price and age, for users' takeovers | |
+| `Prices.readAt`, `Prices.unsure` | our own reads; the feed | a feed that one answer did not bring keeps its price for 10 s, and gets older meanwhile; a feed with too wide a range gets no price, and that is no alarm of ours | |
 | `Liquidator.hot`, `Liquidator.waiting` | who is in trouble | the pace; how many requests the next round needs on a crowded node | |
 
 ## Decides only work for users' markets, or what is not urgent
@@ -49,15 +51,26 @@ Nothing in this table is part of the order of urgent work except the marks and s
 | `Keeper.served`, `Keeper.cut`, `Keeper.unseen` | strangers' launches | the markets of this round; what is over the limit; a new one brings the next round soon |
 | `Keeper.moved`, `Controllers.soonMs`, `Controllers.scanMs`, `Controllers.stale`, `Controllers.rcs` | our own work; controllers of launched markets | cranks of controllers and records that say too much |
 | `Keeper.told`, `Keeper.wake`, `Watch.ids` | whoever posts a price | a crank now instead of in the next round, and the next round at once. By the same rules, budgets and marks as in a round |
-| `Book.lastMs`, `Book.ownMs`, `Book.failMs`, `Book.badSinceMs`, `Book.shape`, `Book.changed`, `Book.changedUser`, `Book.soon` | whoever trades | when all portfolios are listed again. Trades on users' markets do not delay the list for ours, but one list at a time: one under way for users delays ours by at most 20 s |
+| `Book.lastMs`, `Book.ownMs`, `Book.failMs`, `Book.badSinceMs`, `Book.shape`, `Book.changed`, `Book.changedUser`, `Book.soon`, `Book.seen`, `Book.gap` | whoever trades | when all portfolios are listed again. Trades on users' markets do not delay the list for ours, but one list at a time: one under way for users delays ours by at most 20 s |
 | `Registry.counts`, `Registry.scanned`, `Registry.lastScanMs`, `Registry.failMs`, `Registry.fails`, `Registry.short` | strangers' launches; the node | when the launcher records are listed again |
 | `Payouts.nextMs`, `Payouts.ways`, `Payouts.stuck`, `Payouts.list` | who collects fees | the fees of launched markets, 2 transactions a round at most |
 
+## More about the node
+
+| field | who can change it | what it decides | what limits it |
+|---|---|---|---|
+| `Controllers.pools` | the chain | markets whose pool was seen are read in every round, and served before others without one when there are more than `LEAN_MAX_MARKETS` | a pool can not go away |
+| `Prices.stuck` | who can make a token fall by 99 % | a mark of so few atoms that no step is possible: no crank is sent there, health says it (code 1) | looked at anew in every round |
+| `Chain.slotMs`, `Chain.odd`, `Chain.votes`, `Chain.resets` | a broken node; another cluster behind the same gateway | an answer from a slot that can not be there yet is not used. It is believed when for 2 s nearly half of the last answers (12 s, at least 60) say so, or all; when most of 10 s are far below the newest slot, that one is given up, and what was remembered by it with it | a node that answers seldom changes nothing |
+| `Chain.askedMs`, `Chain.once` | the node | an open question for a blockhash is waited for 1.5 s, then the old one serves; when there is none any more a new question goes out, up to three times | 25 s at most |
+
+The processes of the public launch (`../saver`) remember other things: [lean-saver.md](lean-saver.md) has their table.
+
 ## Only for the log and the health file
 
-`Liquidator.stats`, `Liquidator.risk` (since when each is in trouble; also: read again in the next round, and after 30 s without anything to do no faster rounds for him), `Liquidator.alarms`, `Liquidator.userAlarms`, `Liquidator.said`, `Prices.alarms`, `Batcher.stats`, `Outbox.stats`, `Controllers.stats`, `Payouts.stats`, `Registry.stats`, `Watch.stats`, `Chain.calls`, `Chain.recent`.
+`Liquidator.stats`, `Liquidator.risk` (since when each is in trouble; also: read again in the next round, and after 30 s without anything to do no faster rounds for him), `Liquidator.alarms`, `Liquidator.userAlarms`, `Liquidator.said`, `Prices.alarms`, `Batcher.stats`, `Outbox.stats`, `Controllers.stats`, `Payouts.stats`, `Registry.stats`, `Watch.stats`, `Chain.calls`, `Chain.recent`, `Chain.failed` (sends without an answer in a row, and why).
 
 ## Fixed at the start, or only a number that goes up
 
-`Liquidator.their`, `Liquidator.manifest`, `Liquidator.mine`, `Keeper.takers`, `Keeper.now`, `Keeper.o`, `Registry.VERSION`, `Chain.nonce` (no two transactions have the same bytes), `Chain.slot` (newest bank seen).
+`Liquidator.their`, `Liquidator.manifest`, `Liquidator.mine`, `Keeper.takers`, `Keeper.now`, `Keeper.o`, `Chain.fee`, `Chain.nonce` (no two transactions have the same bytes), `Chain.slot` (newest bank seen).
 Parts of the keeper: `Keeper.chain`, `Keeper.registry`, `Keeper.book`, `Keeper.batch`, `Keeper.work`, `Keeper.prices`, `Keeper.liquidator`, `Keeper.outbox`, `Keeper.controllers`, `Keeper.payouts`, `Keeper.watch`.

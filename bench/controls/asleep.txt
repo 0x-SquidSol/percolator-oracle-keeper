@@ -1,0 +1,20 @@
+FAIL FOUND_SEATS_77_AT_2RPS       loss $0 (possible $0, best $0, floor $0) wait 0 s starved 0 of 77 requests 260
+FAIL SEAT_CROWD                   loss $3927 (possible $0, best $0, floor $0) wait 185.6 s starved 220 of 220 requests 260
+FAIL SEAT_GAPS                    loss $2280 (possible $0, best $0, floor $0) wait 159.6 s starved 100 of 100 requests 233
+FAIL SEAT_GIFT                    loss $760 (possible $0, best $0, floor $0) wait 159.6 s starved 40 of 40 requests 233
+FAIL SEAT_OLD_4X_AWAY             loss $0 (possible $0, best $0, floor $0) wait 0 s starved 0 of 5 requests 850
+FAIL SEAT_OLD_6X                  loss $0 (possible $0, best $0, floor $0) wait 0 s starved 0 of 5 requests 850
+FAIL SEAT_OLD_6X_AWAY             loss $0 (possible $0, best $0, floor $0) wait 0 s starved 0 of 5 requests 850
+FAIL SEAT_RANK                    loss $1368 (possible $0, best $0, floor $0) wait 159.6 s starved 72 of 72 requests 233
+FAIL SEAT_REFUSE                  loss $760 (possible $0, best $0, floor $0) wait 159.6 s starved 46 of 46 requests 233
+FAIL seats 20 2/s slow fall       loss $26119.6 (possible $5048.61, best $1364.52, floor $0) wait 164 s starved 400 of 400 requests 224
+FAIL seats 50 25/s                loss $12366.13 (possible $0, best $0, floor $0) wait 80 s starved 1000 of 1000 requests 150
+FAIL seats 50 25/s slow fall      loss $65298.99 (possible $2127.18, best $1106.93, floor $0) wait 169.2 s starved 1000 of 1000 requests 229
+FAIL seats 60 25/s                loss $14839.36 (possible $0, best $0, floor $0) wait 80 s starved 1200 of 1200 requests 150
+FAIL seats 60 25/s slow fall      loss $78358.79 (possible $3704.54, best $1375.28, floor $0) wait 169.2 s starved 1200 of 1200 requests 229
+FAIL seats launch 2/s             loss $2108.86 (possible $0, best $0, floor $0) wait 75.6 s starved 200 of 200 requests 150
+FAIL seats launch 2/s slow fall   loss $13059.8 (possible $684.77, best $80.5, floor $0) wait 164 s starved 200 of 200 requests 224
+FAIL seats launch 200/s           loss $2108.86 (possible $0, best $0, floor $0) wait 75.6 s starved 200 of 200 requests 150
+FAIL seats launch 200/s slow fall loss $13059.8 (possible $0, best $0, floor $0) wait 164 s starved 200 of 200 requests 224
+FAIL seats launch 25/s            loss $2108.86 (possible $0, best $0, floor $0) wait 75.6 s starved 200 of 200 requests 150
+FAIL seats launch 25/s slow fall  loss $13059.8 (possible $155.64, best $40.25, floor $0) wait 164 s starved 200 of 200 requests 224

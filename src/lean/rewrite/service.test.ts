@@ -7,7 +7,8 @@ import * as path from "node:path";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { Keypair } from "@solana/web3.js";
-import { watchUrl } from "./main.js";
+import { Connection } from "@solana/web3.js";
+import { patient, watchUrl } from "./main.js";
 import { Watch } from "./watch.js";
 
 const ROOT = path.resolve(import.meta.dirname, "../../.."), key = () => Keypair.generate().publicKey.toBase58();
@@ -53,4 +54,10 @@ test("the watched prices follow the served markets: each once, those no longer u
   const conn: any = { onProgramAccountChange: (_: unknown, g: any) => { f = g; return 0; }, onAccountChange: (k: any) => { if (broken) throw new Error("closed"); on.push(k.toBase58()); return on.length; }, removeAccountChangeListener: async (id: number) => { off.push(id); throw new Error("closed"); } }, lines: string[] = [];
   const w = new Watch({ conn, push: keys[0], now: () => 5, log: (l) => lines.push(l), hit: (k, a) => hits.push(`${k} ${a.slot}`) }); w.keep(keys.slice(1, 4)); w.keep(keys.slice(1, 4)); assert.equal(on.length, 3); w.keep(keys.slice(2, 5)); assert.deepEqual([on.length, off], [4, [1]]); w.keep(keys); assert.equal(w.stats.accounts, 50, "at most");
   f({ accountId: keys[9], accountInfo: { data: Buffer.alloc(1), owner: keys[0], lamports: 1 } }, { slot: 7 }); assert.deepEqual(hits, [`${keys[9].toBase58()} 7`]); broken = true; w.keep([Keypair.generate().publicKey]); assert.match(lines.join(), /not watched/); await new Promise((r) => setTimeout(r, 5));
+});
+
+test("a websocket that is refused is opened again less and less often, and every second again once it has worked", () => {
+  const on = new Map<string, () => void>(), ws: any = { on: (e: string, f: () => void) => on.set(e, f), reconnect_interval: 1_000 }; patient({ _rpcWebSocket: ws } as any); const seen: number[] = []; for (let i = 0; i < 8; i++) { on.get("error")!(); seen.push(ws.reconnect_interval); }
+  assert.deepEqual(seen, [2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000, 60_000]); on.get("open")!(); assert.equal(ws.reconnect_interval, 1_000);
+  const real = new Connection("http://127.0.0.1:1") as any; assert.equal(typeof real._rpcWebSocket.on, "function"); assert.equal(real._rpcWebSocket.reconnect_interval, 1_000); assert.doesNotThrow(() => patient({} as any));
 });

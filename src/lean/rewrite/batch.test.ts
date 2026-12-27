@@ -35,3 +35,9 @@ test("while an item is on its way to the node nobody else may send it: a new pri
   const { sent, batch, item } = stand(), first = batch.send([item(1)], 1_000); assert.equal(batch.ready("k1", 1_000), false); assert.equal(batch.ready("k2", 1_000), true); await first; assert.equal(sent.length, 1); assert.equal(batch.ready("k1", 1_000 + MISS_SLOTS), true);
   const bad = stand({ down: () => true }), second = bad.batch.send([bad.item(1)], 1_000); assert.equal(bad.batch.ready("k1", 1_000), false); await second; assert.equal(bad.batch.ready("k1", 1_000), true, "an outage does not keep it");
 });
+test("urgent ones that were sent without effect travel in halves: 12, 6, 3, one by one; those that never missed stay together", async () => {
+  const { sent, batch, item } = stand(), all = (from: number, n: number) => Array.from({ length: n }, (_, i) => item(from + i, { rush: 10, packs: true })), sizes: number[][] = []; let slot = 1_000;
+  for (let i = 0; i < 5; i++) { const n = sent.length, l = all(1, 12); assert.ok(l.every((x) => batch.ready(x.key, slot))); await batch.send(l, slot); sizes.push(sent.slice(n).map((x) => x.length)); slot += 10; }
+  assert.deepEqual(sizes, [[12], [6, 6], [3, 3, 3, 3], Array(12).fill(1), Array(12).fill(1)]);
+  for (const x of all(1, 12)) batch.ready(x.key, slot); const n = sent.length; await batch.send([...all(1, 2), ...all(20, 12)], slot); assert.deepEqual(sent.slice(n).map((x) => x.length).sort((a, b) => a - b), [1, 1, 12]);
+});

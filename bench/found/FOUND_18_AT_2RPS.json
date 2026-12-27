@@ -1,0 +1,67 @@
+{
+ "from": "search against #586, seed 2",
+ "not": "it was 77 traders before shrinking",
+ "spec": {
+  "name": "FOUND_18_AT_2RPS",
+  "seed": 200142,
+  "slotMs": 400,
+  "secs": 420,
+  "node": {
+   "rate": 2,
+   "latency": 250,
+   "lag": 2,
+   "drop": 0.05,
+   "fail": 0.05,
+   "late": 0,
+   "lost": 0.05
+  },
+  "takers": {
+   "own": 2,
+   "user": 4,
+   "usd": 5000000
+  },
+  "markets": [
+   {
+    "n": 1,
+    "kind": "own",
+    "buffer": 100000,
+    "path": [
+     [
+      0,
+      80
+     ]
+    ],
+    "cranked": 1
+   },
+   {
+    "n": 2,
+    "kind": "user",
+    "buffer": 20000,
+    "path": [
+     [
+      0,
+      80
+     ]
+    ],
+    "cranked": 1
+   }
+  ],
+  "groups": [
+   {
+    "n": 18,
+    "legs": [
+     {
+      "at": 0,
+      "usd": 37500
+     }
+    ],
+    "bps": 1010
+   }
+  ],
+  "actors": [],
+  "twins": true,
+  "restarts": [
+   53
+  ]
+ }
+}

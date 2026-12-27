@@ -89,7 +89,7 @@ devnet nor mainnet). **Mainnet needs `LEAN_CLUSTER=mainnet-beta` and `CONFIRM_MA
 
 ## Health
 
-`LEAN_HEALTH_FILE` gets `{ writtenAt, source, health }` every 5 s: `code` 0 ok / 1 degraded / 2 failing / 3 blind. Degraded
+`LEAN_HEALTH_FILE` gets `{ writtenAt, source, health }` every 2 s: `code` 0 ok / 1 degraded / 2 failing / 3 blind. Degraded
 reasons: see "Liquidator alarms" below. Code 2
 = three crank ticks in a row failed or no success for `max(60 s, 10 polls)`; the price loops report 3 when the Market cannot
 be read for 10 s. `rpc` carries the failover snapshot (active endpoint, switches).

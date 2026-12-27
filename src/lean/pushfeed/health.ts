@@ -5,6 +5,8 @@ export interface MarketHealth {
   market: string; feed: string; servable: boolean; lastReason: string | null;
   lastValue: { price: string; conf: string; pubTime: string; atSec: number } | null;
   sourcesFresh: number; sourcesTotal: number;
+  /** Jupiter has not answered for this token for so many seconds and its last price holds the pool's (value.ts QUIET_MAX_SEC); 0 = it answers */
+  quietSec?: number;
   lastLandedSlot: number | null; onchainPostSlot: string | null;
   skips: Record<string, number>; consecutiveFailures: number;
 }

@@ -1,0 +1,71 @@
+--- a/src/lean/rewrite/answers.ts
++++ b/src/lean/rewrite/answers.ts
+@@ -18,7 +18,7 @@
+ 
+ /** the relay takes no price from further ahead than this */ const EARLY_S = 30n;
+ /** `ageS`: seconds, for a PushFeed slots. `limited`: only there, the price that the mark follows (at most 10 % a minute); `price` is then what the pushers say now */
+-export interface FeedPrice { price: bigint; ageS: bigint; limited?: bigint; /** how far the price may be off, same unit */ conf?: bigint; /** the slot it was agreed on (PushFeed) */ at?: bigint; /** the last slot in which the pushers agreed, on the same price too */ agreed?: bigint }
++export interface FeedPrice { price: bigint; ageS: bigint; limited?: bigint; /** how far the price may be off, same unit */ conf?: bigint; /** the slot it was agreed on (PushFeed) */ at?: bigint; /** how often the pushers have agreed, on the same price too */ aggCount?: bigint }
+ /** price of a feed account in 1e-6, or why there is none */
+ export function feedPrice(a: Acct | null | undefined, unix: bigint | null): FeedPrice | string {
+   if (!a) return "the price account does not show"; if (unix === null) return "the clock does not show";
+@@ -29,6 +29,6 @@
+ export function pushPrice(a: Acct | null | undefined, slot: number, unix: bigint | null = null): FeedPrice | string {
+   if (!a) return "the price account does not show"; if (a.data.length !== FEED_SIZE) return "the price account is not a PushFeed";
+   const f = parseFeed(a.data); if (f.paused) return "its price feed is paused"; if (f.price === 0n || f.limPrice === 0n) return "its price feed has no price yet: two pushers have to agree";
+-  const now = BigInt(Math.max(a.slot, slot - LAG_SLOTS)), slots = now > f.publishSlot ? now - f.publishSlot : 0n, time = f.aggTime, secs = unix !== null && unix > time ? unix - time : 0n; return { price: f.price, limited: f.limPrice, ageS: secs > slots ? secs : slots, at: f.publishSlot, agreed: f.lastAggSlot };
++  const now = BigInt(Math.max(a.slot, slot - LAG_SLOTS)), slots = now > f.publishSlot ? now - f.publishSlot : 0n, time = f.aggTime, secs = unix !== null && unix > time ? unix - time : 0n; return { price: f.price, limited: f.limPrice, ageS: secs > slots ? secs : slots, at: f.publishSlot, aggCount: f.aggCount };
+ }
+ const LAG_SLOTS = 40;
+--- a/src/lean/rewrite/vendor/companions/feedrelay.ts
++++ b/src/lean/rewrite/vendor/companions/feedrelay.ts
+@@ -291,11 +291,14 @@
+     ewmaPrice: u64(b, 296), multBps: u64(b, 304), minFundDt: u64(b, 312), crankCount: u64(b, 320), /** running total, K units (1/10,000 price unit) */ cumFundK: u64(b, 328),
+     /** mode 1: the carry numerator over `FUND_CARRY_DEN` (fix round 2) and its direction (`carrySign`). */
+     fundCarry: u64(b, 336), carrySign: b[344], /** v2: the source's relay-root entry */ rootIdx: b[346],
+-    /** `SOURCE_PUSH`: up to which slot the mark has been paid, and what was left then (`paceRoom`) */ paceSlot: u64(b, 216), paceLeft: u64(b, 224),
++    /** `SOURCE_PUSH`: the slot of the crank that paid last, what was left then, and which agreement it was (`paceRoom`) */ paceSlot: u64(b, 216), paceLeft: u64(b, 224), paceAgg: b.readUInt32LE(276),
+     /** fix round 7: low 32 bits of (slot + 1) of the slot whose crank last blended the EWMA (0 = none) */ ewmaTag: b.readUInt32LE(348) };
+ }
+-/** How far the mark of a user's market may go now, in price units (Lean `paceRoomU`): a 1500th for each slot between the last agreement that it was paid for and the feed's last one (`lastAggSlot`), 25 of them at most. */
+-export const paceRoom = (c: { paceSlot: bigint; paceLeft: bigint }, mark: bigint, agreed: bigint): bigint => { const d = agreed > c.paceSlot ? agreed - c.paceSlot : 0n, got = c.paceLeft + mark * (d < 25n ? d : 25n), most = mark * 25n + 1500n; return (got < most ? got : most) / 1500n; };
++/**
++ * How far the mark of a user's market may go at a crank in slot `now`, in price units (Lean `paidNow`, `paceRoomU`): when the feed's `aggCount` says that the pushers have agreed anew since the last payment, a 1500th for each slot since the
++ * crank that paid last, 25 of them at most.
++ */
++export const paceRoom = (c: { paceSlot: bigint; paceLeft: bigint; paceAgg: number }, mark: bigint, feed: { aggCount: bigint }, now: bigint): bigint => { const d = Number(BigInt.asUintN(32, feed.aggCount)) !== c.paceAgg && now > c.paceSlot ? now - c.paceSlot : 0n, got = c.paceLeft + mark * (d < 25n ? d : 25n), most = mark * 25n + 1500n; return (got < most ? got : most) / 1500n; };
+ /** Toly's Custom FEED (OracleAdapter.lean FeedOff): magic "FEED"@0, price@8, conf@16, publishSlot@24. */
+ export function parseFeed(b: Buffer) {
+   if (b.length !== FEED_SIZE || b.readUInt32LE(0) !== 0x44454546) throw new Error("not a FEED");
+--- a/src/lean/rewrite/vendor/companions/orders.ts
++++ b/src/lean/rewrite/vendor/companions/orders.ts
+@@ -109,7 +109,7 @@
+ export const closeLineBps = (x: { book: boolean; imBps: bigint; mmBps: bigint }) => x.mmBps + (x.book && x.imBps > x.mmBps ? (x.imBps - x.mmBps) / 4n : 0n);
+ /**
+  * Anybody: closes the seats whose margin is under `closeLineBps` at the mark and at the source's price, up to 8 (7 in a transaction without a lookup table), and leaves out the others
+- * without an error. The largest first: on a market with a public feed the pool must hold the other side of all of a position; on a user's market it takes contracts over, as far as its money allows. `source`: the relay's source account, as for `fastFill`. No Refresh before it.
++ * without an error. On a user's market a seat that has Core's margin at the mark waits while the source is more than 1 % from the mark. The largest first: on a market with a public feed the pool must hold the other side of all of a position; on a user's market it takes contracts over, as far as its money allows. `source`: the relay's source account, as for `fastFill`. No Refresh before it.
+  */
+ export const closeUnder = (p: Pool, a: { relayCfg: PublicKey; source: PublicKey; seats: { seat: PublicKey; portfolio: PublicKey }[] }) => {
+   if (a.seats.length < 1 || a.seats.length > 8) throw new Error("1 to 8 seats");
+@@ -118,7 +118,8 @@
+ const overSeats = (p: Pool, op: number, a: Parameters<typeof closeUnder>[1]) => new TransactionInstruction({ programId: p.program, data: Buffer.from([op]), keys: [w(p.cfg), r(p.percolator), r(p.dex), w(p.market), w(p.lpPortfolio), r(p.rcPda), r(a.relayCfg), r(a.source),
+     ...a.seats.flatMap((s) => [w(s.portfolio), w(s.seat), w(deriveTakerRec(p.program, p.cfg, s.portfolio)[0])])] });
+ /**
+- * Anybody, when `sideOver(..)` is above 0: closes a long seat against a short seat, as far as the larger side is worth more than half of the pool's money. The pool has no part in it.
++ * Anybody, when `sideOver(..)` is above 0: closes a long seat against a short seat, as far as the larger side is worth more than half of the pool's money (all of it while the mark is more than 1 % from the
++ * source's price; it then lands and closes less than `sideOver` says, or nothing). The pool has no part in it.
+  * Price: the source's, at most 1 % from the mark; without any fee. The largest seats first. Nothing to do is no error. No Refresh before it.
+  */
+ export const closeTwo = (p: Pool, a: { relayCfg: PublicKey; source: PublicKey; long: { seat: PublicKey; portfolio: PublicKey }; short: { seat: PublicKey; portfolio: PublicKey } }) => overSeats(p, 23, { ...a, seats: [a.long, a.short] });
+--- a/src/lean/saver/reader.ts
++++ b/src/lean/saver/reader.ts
+@@ -103,7 +103,7 @@
+   private market(key: string, a: Answer): boolean {
+     const { pins } = this.o, x = this.places.get(key)!, get = (k: PublicKey | null) => (k ? a.of.get(k.toBase58()) ?? null : null), raw = get(x.market), relay = get(x.relay), cfg = get(x.cfg); if (!raw) return true; if (!raw.owner.equals(pins.percolator)) return false; const m = readMarket(key, raw.data), held = m.rawBasisLong > 0n || m.rawBasisShort > 0n; if (!a.of.has(x.cfg.toBase58())) return !held;
+     let feed: Feed | null = null; if (relay && relay.owner.equals(pins.feedRelay)) { const r = parseRelayCfg(relay.data); if (!x.source) this.more = true; x.source = r.sourceAccount; const s = get(x.source), acct = s && { ...s, slot: a.slot, lamports: 0 }, push = r.sourceType === SOURCE_PUSH, f = !acct ? "its price account was not read" : push ? pushPrice(acct, a.slot, a.unix) : feedPrice(acct, a.unix);
+-      if (!m.oracleAuth.equals(x.authority)) this.say(`auth:${key}`, `MARKET ${key}: its relay is not its oracle`); else if (r.halt === 1 || typeof f === "string" || f.ageS > r.maxSourceAge || (!push && f.conf !== undefined && f.conf * 10_000n > f.price * r.maxConfBps)) { if (typeof f === "string") this.say(`feed:${key}`, `MARKET ${key}: ${f}`); } else feed = { target: held ? f.price : f.limited ?? f.price, price: f.price, age: f.ageS, still: push && held && paceRoom(r, m.markPrice, f.agreed!) * 10_000n < m.markPrice * GAP_BPS }; }
++      if (!m.oracleAuth.equals(x.authority)) this.say(`auth:${key}`, `MARKET ${key}: its relay is not its oracle`); else if (r.halt === 1 || typeof f === "string" || f.ageS > r.maxSourceAge || (!push && f.conf !== undefined && f.conf * 10_000n > f.price * r.maxConfBps)) { if (typeof f === "string") this.say(`feed:${key}`, `MARKET ${key}: ${f}`); } else feed = { target: held ? f.price : f.limited ?? f.price, price: f.price, age: f.ageS, still: push && held && paceRoom(r, m.markPrice, { aggCount: f.aggCount! }, BigInt(a.slot)) * 10_000n < m.markPrice * GAP_BPS }; }
+     if (cfg && cfg.owner.equals(pins.riskController) && cfg.data.length === RC_CFG_SIZE) x.lp = parseRiskCfg(cfg.data).lpPortfolio; const lp = x.lp ? this.rows.get(x.lp.toBase58())?.p ?? null : null, ready = !!cfg && !!lp && x.source !== null;
+     const seats: Seat[] = []; for (const { p } of this.rows.values()) if (p.key !== lp?.key && p.legs.some((l) => mkt(l) === key && isOpen(l))) { const s = this.marks.get(p.key); seats.push({ p, state: s?.state ?? 0, since: s?.since ?? 0n }); }
+     const keys = { program: pins.riskController, cfg: x.cfg, percolator: pins.percolator, dex: pins.dex, market: x.market, lpPortfolio: x.lp ?? x.market, rcPda: x.pda };

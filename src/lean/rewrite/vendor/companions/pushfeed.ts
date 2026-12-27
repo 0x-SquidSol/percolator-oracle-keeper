@@ -1,5 +1,5 @@
 /**
- * Client for Companions.PushFeed (percolator_pushfeed.so): instruction builders, account parsers and the aggregation mirror.
+ * Client for Companions.PushFeed (push_feed.so): instruction builders, account parsers and the aggregation mirror.
  * Account orders and data layouts mirror Companions/PushFeed.lean (RootOff, SetOff, KeyOff, FeedOff, PostOff, PostIx, ParOff).
  */
 import { PublicKey, TransactionInstruction, AccountMeta, SystemProgram } from "@solana/web3.js";
@@ -76,7 +76,7 @@ export function initSet(prog: PublicKey, a: { set: PublicKey; admin: PublicKey; 
   return new TransactionInstruction({ programId: prog, data: d, keys: [w(a.set), w(deriveRoot(prog)[0]), r(a.admin, true)] });
 }
 
-/** Op 2 InitFeed: `capUsd` = the most open interest (atoms) in which new positions are taken. accounts feed (W), set, root (W), admin (S). The feed account (FEED_SIZE, owner = prog) must be created first. */
+/** Op 2 InitFeed: `capUsd` = the most open interest, in units of the quote token, in which a pool takes new positions (two wallets that trade in Core alone can go past it). accounts feed (W), set, root (W), admin (S). The feed account (FEED_SIZE, owner = prog) must be created first. */
 export function initFeed(prog: PublicKey, a: { feed: PublicKey; set: PublicKey; admin: PublicKey; unitExp: number; policyHash: Buffer; capUsd: bigint }) {
   const d = Buffer.alloc(48); d[0] = 2; d.writeInt8(a.unitExp, 1); hash(a.policyHash).copy(d, 8, 0, 32); u64(d, 40, a.capUsd);
   return new TransactionInstruction({ programId: prog, data: d, keys: [w(a.feed), r(a.set), w(deriveRoot(prog)[0]), r(a.admin, true)] });
@@ -156,7 +156,7 @@ export function revertTighten(prog: PublicKey, a: { set: PublicKey; guardian: Pu
   return new TransactionInstruction({ programId: prog, data: Buffer.from([9]), keys: [w(a.set), r(deriveRoot(prog)[0]), r(a.guardian, true)] });
 }
 
-/** Op 10 SetPause: accounts root (W), signer (S), feeds (W). Guardian/admin: on/off. Armed pauser: on only, once per call. */
+/** Op 10 SetPause: accounts root (W), signer (S), feeds (W). Guardian/admin: on/off. Armed pauser: on only, and once: then disarmed until SetPausers. */
 export function setPause(prog: PublicKey, a: { signer: PublicKey; feeds: PublicKey[]; on: boolean }) {
   return new TransactionInstruction({ programId: prog, data: Buffer.from([10, a.on ? 1 : 0]),
     keys: [w(deriveRoot(prog)[0]), r(a.signer, true), ...a.feeds.map((f) => w(f))] });
@@ -211,7 +211,7 @@ export function parseFeed(b: Buffer) {
     magic2: b.readUInt32LE(32), version: b[36], paused: b[37] === 1, unitExp: b.readInt8(38), set: pk(b, 40),
     policyHash: Buffer.from(b.subarray(72, 104)), lastAggSlot: b.readBigUInt64LE(104), aggCount: b.readBigUInt64LE(112), posts,
     pending: { kind: b[440], proposeSlot: b.readBigUInt64LE(448), effectiveSlot: b.readBigUInt64LE(456), policy: Buffer.from(b.subarray(464, 496)), capUsd: b.readBigUInt64LE(496) },
-    /** the price that the mark follows (0 = none yet), the slot its limit counts from, the cap */ limPrice: b.readBigUInt64LE(512), limSlot: b.readBigUInt64LE(520), capUsd: b.readBigUInt64LE(528),
+    /** the price that the mark follows (0 = none yet), the slot its limit counts from, the cap */ limPrice: b.readBigUInt64LE(512), limSlot: b.readBigUInt64LE(520), capUsd: b.readBigUInt64LE(528), /** the clock (unix s) when the pushers last agreed */ aggTime: b.readBigUInt64LE(536),
   };
 }
 
@@ -221,9 +221,11 @@ export function countsPost(p: Params, nowSlot: bigint, nowTs: bigint, k: KeyEnt,
   return k.live && k.activeFrom <= nowSlot && s.gen === k.gen && s.postSlot <= nowSlot && nowSlot - s.postSlot <= p.maxAgeSlots &&
     (nowTs <= s.pubTime || nowTs - s.pubTime <= p.maxAgeSecs) && s.price > 0n && s.price <= MAX_PRICE && s.conf <= (s.price * p.confCapBps) / 10_000n;
 }
-/** The limited price after an aggregate `raw`, `dt` slots after the last (Lean `limitU`): at most 10 % per 150 slots, never more than one such step. */
-export const LIMIT = { bps: 1000n, slots: 150n, div: 1500n, firstMin: 10_000n } as const;
+/** The limited price after an aggregate `raw`, `dt` slots after the last (Lean `limitU`): at most 10 % per 150 slots and update; many small steps add up to 10.5 %.
+ *  Below `least` it does not follow: a tenth of less than 10 is nothing, and it could never move again (Lean `limRaw`). */
+export const LIMIT = { bps: 1000n, slots: 150n, div: 1500n, firstMin: 10_000n, least: 10n } as const;
 export function limitPrice(lim: bigint, raw: bigint, dt: bigint): bigint {
+  if (raw < LIMIT.least) raw = LIMIT.least;
   if (lim === 0n) return raw >= LIMIT.firstMin ? raw : 0n;
   const room = (lim * (dt < LIMIT.slots ? dt : LIMIT.slots)) / LIMIT.div;
   return raw >= lim ? (raw - lim > room ? lim + room : raw) : lim - raw > room ? lim - room : raw;
@@ -242,6 +244,6 @@ export function aggregate(p: Params, nowSlot: bigint, nowTs: bigint, keys: KeyEn
   const m = lowerMedian(F.map((s) => s.price));
   const A = F.filter((s) => within(p.bandBps, m, s.price));
   if (BigInt(A.length) < p.k) return null;
-  const minS = A.map((s) => s.postSlot).reduce((a, b) => (b < a ? b : a));
+  const minS = A.map((s) => s.postSlot).sort((a, b) => (a < b ? 1 : a > b ? -1 : 0))[Number(p.k) - 1]; // the k-th newest: a quorum is as new
   return { price: m, conf: lowerMedian(A.map((s) => s.conf)), publishSlot: minS < prevSlot ? prevSlot : minS };
 }

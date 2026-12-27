@@ -1,0 +1,66 @@
+{
+ "from": "search against #586, seed 3",
+ "spec": {
+  "name": "FOUND_8_LARGE_TWO_KEEPERS",
+  "seed": 300053,
+  "slotMs": 400,
+  "secs": 420,
+  "node": {
+   "rate": 2,
+   "latency": 250,
+   "lag": 1
+  },
+  "takers": {
+   "own": 2,
+   "user": 4,
+   "usd": 5000000
+  },
+  "markets": [
+   {
+    "n": 1,
+    "kind": "own",
+    "buffer": 100000,
+    "path": [
+     [
+      0,
+      85
+     ]
+    ],
+    "cranked": 2
+   },
+   {
+    "n": 2,
+    "kind": "own",
+    "buffer": 100000,
+    "path": [
+     [
+      0,
+      85.3
+     ]
+    ],
+    "cranked": 1
+   }
+  ],
+  "groups": [
+   {
+    "n": 8,
+    "legs": [
+     {
+      "at": 0,
+      "usd": 300000
+     },
+     {
+      "at": 2,
+      "usd": 90000
+     }
+    ],
+    "bps": 1010
+   }
+  ],
+  "actors": [],
+  "restarts": [
+   45
+  ],
+  "twins": true
+ }
+}

@@ -70,7 +70,7 @@ export function check(p: Pfl, markets: Markets, slot: bigint): Check {
   return c;
 }
 /** the price goes so much further against him before anybody acts */
-const STAKE_BPS = 1_000n;
+export const STAKE_BPS = 1_000n;
 /**
  * What the buffers of the markets `on` would pay for this portfolio if the price went 10 % further against it before anybody acted. The Core pays a loss from the position's own lock, then from free money, never
  * from another position's lock. So: for each position there, its loss that is not booked yet and 10 % of its value, less its own lock and its own gain; from the sum the free money goes off, as far as the losses of

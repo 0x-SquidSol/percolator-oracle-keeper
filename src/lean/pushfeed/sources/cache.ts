@@ -14,6 +14,10 @@ import type { RawQuote } from "./types.ts";
 
 /** after an HTTP 429 a source is left alone this long, in every process */
 export const CACHE_RATE_LIMIT_BACKOFF_MS = 10_000;
+/** when the refusal says when the window opens again: from half a second after that, never later than the wait above */
+export const backoffMs = (err: string, errAtMs: number): number => { const at = Number(/HTTP 429 reset=(\d+)/.exec(err)?.[1] ?? NaN) * 1_000 + 500 - errAtMs; return at > 0 && at < CACHE_RATE_LIMIT_BACKOFF_MS ? at : CACHE_RATE_LIMIT_BACKOFF_MS; };
+/** the service answered and has no price for this token: its old price is no longer kept */
+export const NO_PRICE = /no price for mint/;
 /** any other failure (timeout, 5xx, "no price") is shared for at most this long, so a flapping source is not retried by all six processes in the same tick */
 export const CACHE_ERROR_TTL_MS = 2_000;
 
@@ -57,7 +61,7 @@ export class SourceCache {
     if (!e) return null;
     const age = (t: number | undefined) => { const a = t === undefined ? Infinity : now - t; return a >= 0 ? a : Infinity; };
     if (e.err !== undefined) {
-      const hold = /HTTP 429/.test(e.err) ? CACHE_RATE_LIMIT_BACKOFF_MS : Math.min(intervalMs, CACHE_ERROR_TTL_MS);
+      const hold = /HTTP 429/.test(e.err) ? backoffMs(e.err, e.errAtMs!) : Math.min(intervalMs, CACHE_ERROR_TTL_MS);
       return age(e.errAtMs) < hold ? (e.quote ?? new Error(e.err)) : null;
     }
     return e.quote && age(e.quoteAtMs) < intervalMs ? e.quote : null;
@@ -68,7 +72,7 @@ export class SourceCache {
     try {
       const prev = this.read(id);
       const next: CacheEntry = v instanceof Error
-        ? { v: 1, id, ...(prev?.quote ? { quote: prev.quote, quoteAtMs: prev.quoteAtMs! } : {}), err: v.message.slice(0, 200), errAtMs: now }
+        ? { v: 1, id, ...(prev?.quote && !NO_PRICE.test(v.message) ? { quote: prev.quote, quoteAtMs: prev.quoteAtMs! } : {}), err: v.message.slice(0, 200), errAtMs: now }
         : { v: 1, id, quote: { price: v.price, time: v.time }, quoteAtMs: now };
       const f = this.fileOf(id), tmp = `${f}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(next), { mode: 0o600 });

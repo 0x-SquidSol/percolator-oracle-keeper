@@ -38,7 +38,7 @@ for (const name of NAMES) test(`${name}: real account priced within 2% of Jupite
   const amounts = [fx(name).vaultA, fx(name).vaultB].map((v) => decodeTokenAccount(Buffer.from(v.data, "base64")).amount) as [bigint, bigint];
   const usd = poolSpot(view, leg, amounts) * (quoteLeg ? FIX.solUsd : 1);
   assert.ok(Math.abs(usd / jupiterUsd - 1) < 0.02, `${name} ${usd} vs ${jupiterUsd}`);
-  assert.ok(reader.quoteReserve(leg)! > 0, "the quote-side vault was read");
+  if (leg.dex === "meteora-dlmm") assert.equal(reader.quoteReserve(leg), 0, "what lies at its price is not read, so it counts for nothing"); else assert.ok(reader.quoteReserve(leg)! > 0, "the quote-side vault was read");
 
   const err = async (acct: AccountInfo<Buffer>, floor = false) => { const c = chain(); c.set(account.address, acct); return (await sampleOne(c, leg, floor))?.message ?? "accepted"; };
   assert.match(await err(info(account, { owner: WHIRLPOOL_PROGRAM })), /not owned by the/);
@@ -108,13 +108,28 @@ test("liquidity floor: under 5,000 USD of quote the pool source of a user feed i
   }
 });
 
-test("liquidity floor reads the vaults of concentrated pools", async () => {
-  const f = fx("dlmm_trump_usdc"), m = chain(), reader = new PoolReader(connOf(m));
+test("the quote side of a concentrated pool is read only for the liquidity floor, and is no more than its vault", async () => {
+  const f = fx("clmm_trump_usdc"), m = chain(), reader = new PoolReader(connOf(m));
   await reader.sample([f.leg]);
   assert.equal(reader.quoteReserve(f.leg), undefined);
   await reader.sample([f.leg], new Set([legKey(f.leg)]));
-  const vq = DEXES[f.leg.dex].view(Buffer.from(f.account.data, "base64")).mintA === f.leg.quoteMint ? f.vaultA : f.vaultB;
-  assert.equal(reader.quoteReserve(f.leg), Number(decodeTokenAccount(Buffer.from(vq.data, "base64")).amount) / 1e6);
+  const vq = DEXES[f.leg.dex].view(Buffer.from(f.account.data, "base64")).mintA === f.leg.quoteMint ? f.vaultA : f.vaultB, vault = Number(decodeTokenAccount(Buffer.from(vq.data, "base64")).amount) / 1e6;
+  assert.ok(reader.quoteReserve(f.leg)! > 0 && reader.quoteReserve(f.leg)! <= vault);
+});
+
+test("a Meteora DLMM pair gives a user's token no price: $666,469 in its vaults, but nobody looked whether anything lies at its price (moved by 300 empty bins it says 35 % more)", async () => {
+  const f = fx("dlmm_trump_usdc"), prices: number[] = [];
+  for (const bins of [0, 300]) {
+    const m = chain(); m.set(f.account.address, patched(f.account, (d) => { d.writeInt32LE(d.readInt32LE(76) + bins, 76); }));
+    let now = 1_800_000_000_000;
+    const hub = new SourceHub({ fetchFn: (async () => new Response("{}")) as typeof fetch, nowMs: () => now, timeoutMs: 1000, hermes: { url: "https://h" }, jupiter: { url: "https://j" }, coingecko: { url: "https://c", plan: "demo" }, allowFixed: true, pool: new PoolReader(connOf(m), () => now) });
+    const user = loadPolicy(expandUserPolicy({ ...userEvent(f), s: "TRUMP", p: [["md", f.leg.pool, "USDC"]] })).policy, file = { ...user, market: "FILE", token: undefined };
+    let r = await hub.fetch([user, file]);
+    for (let i = 0; i < 4; i++) { now += 5_000; r = await hub.fetch([user, file]); }
+    const u = r.obs.get(user.market)![0]!; assert.equal(u.price, undefined, `${bins} bins away: ${u.price}`); assert.match(u.err!, /liquidity floor/);
+    prices.push(r.obs.get("FILE")![0]!.price!);
+  }
+  assert.ok(prices[1]! / prices[0]! > 1.3, "a policy from a file, chosen by us, keeps reading it");
 });
 
 test("one failed RPC call among several: the last pool reading stands with its own time until maxAgeSec; a pool that is gone is an error at once", async () => {

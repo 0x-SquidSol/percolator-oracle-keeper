@@ -13,8 +13,8 @@ export interface PushFeed extends Feed { push: true; /** what each pusher posts 
 export class PushWorld extends World {
   readonly pfAdmin = Keypair.generate(); readonly pushers = [0, 1, 2].map(() => Keypair.generate()); readonly pushSet = Keypair.generate(); readonly policy = Buffer.alloc(32, 7);
   get pf(): PublicKey { return (this.ids as any).push_feed; }
-  constructor() {
-    super(); const id = Keypair.generate().publicKey; (this.ids as any).push_feed = id; (this as any).program(id, fs.readFileSync(ELF)); const guardian = Keypair.generate().publicKey;
+  constructor(other: Record<string, string> = {}, closed = false) {
+    super(other, closed); const id = Keypair.generate().publicKey; (this.ids as any).push_feed = id; (this as any).program(id, fs.readFileSync(ELF)); const guardian = Keypair.generate().publicKey;
     for (const k of [this.pfAdmin, ...this.pushers]) this.set(k.publicKey, Buffer.alloc(0), SystemProgram.programId, 10_000_000_000);
     this.must([PF.initRoot(id, { authority: this.admin.publicKey, admin: this.pfAdmin.publicKey, guardian, pauser0: Keypair.generate().publicKey, pauser1: Keypair.generate().publicKey, addDelaySlots: 216_000n })]);
     this.must([core.createProgramAccount({ payer: this.admin.publicKey, account: this.pushSet.publicKey, programId: id, space: PF.SET_SIZE }), PF.initSet(id, { set: this.pushSet.publicKey, admin: this.pfAdmin.publicKey, params: PF.DEFAULT_PARAMS, keys: this.pushers.map((k) => k.publicKey) })], [this.pushSet, this.pfAdmin]);
@@ -31,7 +31,9 @@ export class PushWorld extends World {
   }
   /** (a pool for a market of a user has a spread of 1 % at least) */
   override controller(l: Launched, money: bigint, dials: Partial<RC.Dials> = {}) { return super.controller(l, money, { spreadBps: 100n, ...dials }); }
-  launchUser(f: PushFeed): Launched { return this.launch(f, { terms: USER_TERMS, guardian: this.admin.publicKey, relay: { ...FR.USER_MARKET.relay, minFundDt: 25n } }); }
+  launchUser(f: PushFeed, cfg?: PublicKey): Launched { return this.launch(f, { cfg, terms: USER_TERMS, guardian: this.admin.publicKey, relay: { ...FR.USER_MARKET.relay, minFundDt: 25n } }); }
+  /** (closed dex) a pool of $1,000 that nobody trades with, once there is a price: the FeedRelay of c40 moves no mark of a market with positions that has none */
+  pooled(...l: Launched[]): void { for (const x of l) this.controller(x, 1_000_000_000n, { lLaunch: 200n, lev: [300n, 400n, 500n] }); }
   feedOf(f: Feed) { return PF.parseFeed(this.get(f.key)!.data); }
   /** an order against the creator's pool, as the client sends it */
   order(l: Launched, rc: { cfg: PublicKey; lp: Trader }, t: Trader, buys: boolean, qty: bigint, check = true, reduceOnly = !check) {

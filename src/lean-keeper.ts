@@ -45,7 +45,7 @@ async function main() {
   const env0 = process.env;
   // the rewritten Core has a keeper of its own (src/lean/rewrite): one process that finds launched markets by itself
   const stackFile = env0.LEAN_STACK_MANIFEST?.trim() || env0.LEAN_MANIFEST?.trim(), stack = stackFile ? JSON.parse(fs.readFileSync(stackFile, "utf8")) : null;
-  if (stack?.coreRules === "rewrite-v1") return runRewrite(stack, env0, process.argv.slice(2), log, (u) => { mainnetUrls = u; });
+  if (stack?.coreRules === "rewrite-v1") { await runRewrite(stack, env0, process.argv.slice(2), log, (u) => { mainnetUrls = u; }); process.exit(0); /* (a websocket that is opened again and again would keep it alive) */ }
   const manifest = JSON.parse(fs.readFileSync(need("LEAN_MANIFEST"), "utf8"));
   if (env0.LEAN_RELAY_FILE?.trim()) manifest.feedRelay = JSON.parse(fs.readFileSync(env0.LEAN_RELAY_FILE.trim(), "utf8"));
   if (env0.LEAN_ADAPTER_FILE?.trim()) manifest.userMarkets = JSON.parse(fs.readFileSync(env0.LEAN_ADAPTER_FILE.trim(), "utf8"));

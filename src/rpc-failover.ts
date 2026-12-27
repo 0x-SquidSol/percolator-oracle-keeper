@@ -1241,6 +1241,7 @@ export class RpcFailover {
     const isWrite = /"method"\s*:\s*"(sendTransaction|requestAirdrop)"/.test(body0);
     const isStatusPoll = /"method"\s*:\s*"(getSignatureStatuses|getSignatureStatus|getTransaction|isBlockhashValid|getBlockHeight)"/.test(body0);
     const isBlockhash = /"method"\s*:\s*"getLatestBlockhash"/.test(body0);
+    const isAccounts = /"method"\s*:\s*"getMultipleAccounts"/.test(body0);
     // D12: what #0 itself answered with a transient 429 on this request (the cooldown it was given, when it ends, its response).
     let p0Rl: { ms: number; until: number; res: Response | null } | null = null;
     for (let pass = 0; ; pass++) {
@@ -1445,6 +1446,12 @@ export class RpcFailover {
         lastRes = lastRes ?? res;
         continue;
       }
+      // A JSON-RPC error inside a 200 is no answer to a read of accounts: whoever is due in it would stay unseen for as long as this node says so. The next one is asked; park nothing.
+      if (isAccounts && this.eps.length > 1 && (await RpcFailover.isErrorBody(res))) {
+        lastRes = res;
+        requestRejected = true;
+        continue;
+      }
       ep.consecutiveFailures = 0;
       if (isBlockhash && res.status === 200) {
         const lag = await this.blockhashLag(res, ep);
@@ -1497,6 +1504,19 @@ export class RpcFailover {
     if (p0Rl?.res && (isWrite || handBack)) return p0Rl.res; // D12: what a lone #0 returns (web3.js then applies its own 429 retry); r19: reads too
     if (lastRes) return lastRes; // let web3.js apply its own 429 retry; our cooldown makes repeats fail fast
     throw new Error(`rpc-degraded: all ${this.cluster} RPC endpoints are down${lastErr ? ` (last: ${this.scrub(lastErr instanceof Error ? lastErr.message : String(lastErr))})` : ""}`);
+    }
+  }
+
+  /** A 200 whose body is a JSON-RPC error. Such a body is short; one that says to be longer is not read here. */
+  private static async isErrorBody(res: Response): Promise<boolean> {
+    if (res.status !== 200 || Number(res.headers?.get?.("content-length") ?? 0) > 4_096) return false;
+    try {
+      const t = await res.clone().text();
+      if (t.length > 4_096 || !t.includes('"error"')) return false;
+      const j = JSON.parse(t) as { error?: unknown; result?: unknown };
+      return j?.error !== undefined && j.error !== null && j.result === undefined;
+    } catch {
+      return false;
     }
   }
 

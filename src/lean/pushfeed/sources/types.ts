@@ -21,6 +21,7 @@ export async function getJson(ctx: SourceCtx, url: string, headers: Record<strin
   let res: Response;
   try { res = await ctx.fetchFn(url, { headers: { Accept: "application/json", ...headers }, signal: AbortSignal.timeout(ctx.timeoutMs) }); }
   catch (e) { throw new Error(`request failed: ${(e as Error)?.name === "TimeoutError" ? "timeout" : (e as Error)?.message ?? e}`); }
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  // Jupiter says when its window opens again (unix seconds): asking right then costs one call, a fixed wait costs the price
+  if (!res.ok) { const at = res.status === 429 ? Number(res.headers?.get?.("x-ratelimit-reset") ?? NaN) : NaN; throw new Error(`HTTP ${res.status}${Number.isSafeInteger(at) ? ` reset=${at}` : ""}`); }
   try { return await res.json(); } catch { throw new Error("response is not JSON"); }
 }

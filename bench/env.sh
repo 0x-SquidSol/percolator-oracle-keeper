@@ -1,0 +1,1 @@
+P="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd)"; export LEAN_REAL_PROGRAMS=1 LEAN_ELF_CORE="$P/src/lean/rewrite/e2e/programs" LEAN_ELF_OURS="$P/src/lean/rewrite/e2e/programs" LITESVM_DIR="$P" NODE_NO_WARNINGS=1

@@ -9,22 +9,30 @@ import { Bucket, MarketBudgets } from "./budget.js";
 import { Chain, refusal, type Acct } from "./chain.js";
 import { loadRewriteConfig } from "./config.js";
 import { readMarket, readPortfolio, type Mkt } from "./core.js";
-import { Controllers, riskCfg } from "./controller.js";
-import { RC_CFG_SIZE } from "./vendor/companions/risk.js";
+import { Controllers } from "./controller.js";
+import * as PF from "./vendor/companions/pushfeed.js";
+import { parseRiskCfg, RC_CFG_SIZE } from "./vendor/companions/risk.js";
 import { foreignOrder } from "./keeper.js";
 import { check, inTrouble, planTakeover, rescue } from "./plan.js";
 import { Liquidator } from "./liquidator.js";
-import { Prices, feedPrice, gapBps, renewAt } from "./prices.js";
+import { Prices, feedPrice, gapBps, pushPrice, renewAt } from "./prices.js";
 import type { Served } from "./registry.js";
 
 const M = K("market").toBase58(), F = K("feed").toBase58(), served = (o: Partial<Served> = {}): Served => ({ market: K("market"), key: M, name: "BTC", official: true, oracle: "relay", cfg: K("relay"), authority: K("relay"), sources: [K("feed")], maxSourceAge: 60n, maxConfBps: 200n, halted: false, creator: null, record: null, under: null, launchSlot: 0n, ...o });
-const market = (o: Partial<Mkt> = {}): Mkt => ({ ...readMarket(M, account("market").data), ...o }), feed = (price: bigint, unix = UNIX): Acct => account("feed", (b) => { b.writeBigInt64LE(price, 73); b.writeBigInt64LE(unix, 93); });
+const market = (o: Partial<Mkt> = {}): Mkt => ({ ...readMarket(M, account("market").data), ...o }), feed = (price: bigint, unix = UNIX, /** how far it may be off, bps */ off = 5n): Acct => account("feed", (b) => { b.writeBigInt64LE(price, 73); b.writeBigUInt64LE((price * off) / 10_000n, 81); b.writeBigInt64LE(unix, 93); });
 const prices = () => { const b = bench(), chain = chainOf({}, b.now), batch = new Batcher({ chain, payer: payer.publicKey, live: true, now: b.now, log: b.log, name: "C", max: 12 }), p = new Prices({ pins: pins(), batch, now: b.now }); const plan = (m: Mkt, f: Acct | null, s: Partial<Served> = {}, slot = SLOT, unix = UNIX) => p.plan([served(s)], new Map([[M, m]]), new Map([[F, f]]), unix, slot); return { b, p, plan, batch }; };
 const now = (o: Partial<Mkt> = {}) => market({ lastOracleSlot: BigInt(SLOT) - 5n, markPrice: 100_000_000n, fundingCfg: 0n, ...o }), empty = { oiLong: 0n, oiShort: 0n, rawBasisLong: 0n, rawBasisShort: 0n };
 
 test("a crank is due at 10 bps with positions and at 25 bps without, for the first price, and before the price gets old", () => {
   const { p, plan } = prices(); assert.equal(plan(now(), feed(100_090_000n)).length, 0); assert.equal(plan(now(), feed(100_100_000n)).length, 1); assert.equal(p.behind, true); assert.equal(plan(now(empty), feed(100_240_000n)).length, 0); assert.equal(p.behind, false); assert.equal(plan(now(empty), feed(100_250_000n))[0].group, "empty"); assert.equal(plan(now({ ...empty, markPrice: 0n }), feed(1n)).length, 1);
   assert.equal(renewAt(600n), 300n); const late = (age: number) => now({ lastOracleSlot: BigInt(SLOT - age), maxStaleness: 600n }); assert.equal(plan(late(299), feed(100_000_000n)).length, 0); assert.equal(plan(late(300), feed(100_000_000n)).length, 1); assert.equal(gapBps(0n, 5n), 10_000n);
+});
+test("a feed that is less sure than its relay allows is not sent: the program would refuse it each time", () => {
+  const { p, plan } = prices(); assert.equal(plan(now(), feed(110_000_000n, UNIX, 200n)).length, 1); assert.equal(plan(now(), feed(110_000_000n, UNIX, 201n)).length, 0); assert.match(p.alarms.get(M)!, /not sure enough/); assert.equal(plan(now(), feed(110_000_000n)).length, 1); assert.equal(p.alarms.has(M), false);
+});
+test("one answer does not bring the feed: its price still counts for 10 s and gets older meanwhile, then nothing is known; a price from more than 30 s ahead of the chain's clock is none", () => {
+  const { b, p, plan } = prices(), none = () => p.plan([served()], new Map([[M, now()]]), new Map(), UNIX, SLOT); plan(now(), feed(100_000_000n, UNIX - 5n)); const had = p.feeds.get(M)!; assert.equal(had.ageS, 5n); b.ms += 4_000; none(); assert.deepEqual(p.feeds.get(M), { ...had, ageS: 9n }); b.ms += 6_000; none(); assert.equal(p.feeds.get(M)!.ageS, 15n, "from the last read, not added up"); b.ms += 1; none(); assert.equal(p.feeds.has(M), false);
+  assert.equal(plan(now(), feed(110_000_000n, UNIX + 30n)).length, 1); assert.equal(plan(now(), feed(110_000_000n, UNIX + 31n)).length, 0); assert.match(p.alarms.get(M)!, /ahead of the chain/); plan(now(), feed(110_000_000n, UNIX, 201n)); assert.ok(p.unsure.has(M)); plan(now(), feed(110_000_000n)); assert.ok(!p.unsure.has(M));
 });
 test("funding: once a minute while both sides are open and the market has a cap", () => {
   const { b, plan } = prices(), m = now({ fundingCfg: 5n << 32n }); assert.equal(plan(m, feed(100_000_000n)).length, 1); b.ms += 59_000; assert.equal(plan(m, feed(100_000_000n)).length, 0); b.ms += 1_000; assert.equal(plan(m, feed(100_000_000n)).length, 1); b.ms += 60_000; assert.equal(plan({ ...m, oiShort: 0n }, feed(100_000_000n)).length, 0);
@@ -42,6 +50,11 @@ test("the book: a node behind never takes a newer portfolio back, a closed one l
 test("the book: a scan a minute, at once when positions changed, and never put off for long", () => {
   const b = bench(), P = pins(), book = new Book({ percolator: P.percolator, dex: P.dex, now: b.now }), see = (m: Mkt) => book.watch(new Map([[M, m]]), [M]); assert.equal(book.scanDue(), true); book.scanStart(); b.ms += 8_000; see(now()); assert.equal(book.scanDue(), true, "positions we do not know"); book.scanStart(); b.ms += 10_000; assert.equal(book.scanDue(), false); see(now({ rawBasisLong: 1n })); assert.equal(book.scanDue(), true); assert.equal(book.overdue, false); b.ms += 5_000; assert.equal(book.overdue, true); book.scanStart(); assert.equal(book.scanDue(), false); b.ms += 60_000; assert.equal(book.scanDue(), true); assert.equal(book.overdue, false); b.ms += 60_000; assert.equal(book.overdue, true);
 });
+test("the book: a list that does not name everybody who has a position on our markets is asked for again after 8, 16 and then every 20 s; whoever is known stays", () => {
+  const b = bench(), P = pins(), book = new Book({ percolator: P.percolator, dex: P.dex, now: b.now }), key = K("long").toBase58(), a = account("long", undefined, { slot: 60 }), p = book.put(key, a)!.p, leg = p.legs[0], units = leg.rawBasis, m = now({ rawBasisLong: leg.side === 1 ? units : 0n, rawBasisShort: leg.side === 1 ? 0n : units }), k = leg.market.toBase58(); book.rows.clear(); const see = () => book.watch(new Map([[k, m]]), [k]);
+  see(); book.scanStart(); book.scanResult([], 60); let t = 0; for (const s of [8, 16, 20, 20, 20]) { assert.equal(book.scanDue(), false, `${s}`); b.ms += s * 1_000 - 1; if (s < 60) assert.equal(book.scanDue(), false, `${s}`); b.ms += 1; assert.equal(book.scanDue(), true, `${s}`); assert.equal(book.overdue, true); assert.equal(book.forUsers, false); see(); book.scanStart(); book.scanResult([], 60 + t); t++; }
+  book.scanStart(); book.scanResult([{ key, a }], 70); b.ms += 59_000; assert.equal(book.scanDue(), false, "everybody is named"); book.scanResult([], 80); assert.equal(book.rows.size, 1, "one who is known is not forgotten"); b.ms += 0; assert.equal(book.on(new Set([k])).length, 1);
+});
 test("the book: positions that change on users' markets only bring a scan every 20 s, those on ours as before", () => {
   const b = bench(), P = pins(), book = new Book({ percolator: P.percolator, dex: P.dex, now: b.now }), see = (m: Mkt, ours: boolean) => book.watch(new Map([[M, m]]), [M], () => ours); see(now(), false); book.scanStart();
   let n = 0; for (let i = 1n; i <= 120n; i++) { b.ms += 1_000; see(now({ rawBasisLong: i }), false); assert.equal(book.overdue, false); if (book.scanDue()) { n++; book.scanStart(); } } assert.equal(n, 6); b.ms += 8_000; see(now({ rawBasisLong: 7n }), true); assert.equal(book.scanDue(), true);
@@ -52,12 +65,12 @@ test("budgets: a bucket fills with time and may be overdrawn once; what is put o
   const m = new MarketBudgets(b.now, 12, 3); assert.deepEqual([m.try("a"), m.try("a"), m.try("a"), m.try("a"), m.try("b")], [true, true, true, false, true]);
 });
 test("a crowded gateway that needs ten seconds for an answer is waited for after the first two failures; a dead node never for more than three limits", async () => {
-  let ms = 500; const b = bench(), c = new Chain({ conn: { getLatestBlockhash: () => new Promise((r) => setTimeout(() => r({ blockhash: "x", lastValidBlockHeight: 1 }), ms)) } as any, payer, now: b.now, timeoutMs: 400 }), ask = async () => { c.dropBlockhash(); const t = performance.now(); try { await c.blockhash(); return "ok"; } catch { return Math.round((performance.now() - t) / 400); } };
+  let ms = 500; const b = bench(), c = new Chain({ conn: { getLatestBlockhash: () => new Promise((r) => setTimeout(() => r({ blockhash: "x", lastValidBlockHeight: 1 }), ms)) } as any, payer, now: b.now, timeoutMs: 400 }), ask = async () => { const t = performance.now(); try { await c.call("getLatestBlockhash", (x) => x.getLatestBlockhash()); return "ok"; } catch { return Math.round((performance.now() - t) / 400); } };
   assert.equal(await ask(), 1); assert.equal(await ask(), "ok"); ms = 5; assert.equal(await ask(), "ok"); ms = 500; assert.equal(await ask(), 1, "one quick answer: the usual limit again"); ms = 5_000; assert.deepEqual([await ask(), await ask(), await ask()], [2, 3, 3]);
 });
 test("what a refusal is: only the program's own words count, everything else is no verdict", () => {
   const p = refusal(Object.assign(new Error("Transaction simulation failed: Error processing Instruction 3: custom program error: 0x74"), { logs: ["a"] })); assert.deepEqual([p.refused, p.index, p.code], [true, 2, 116]); const q = refusal('{"InstructionError":[1,{"Custom":107}]}'); assert.deepEqual([q.refused, q.index, q.code], [true, 0, 107]);
-  for (const t of ["429 Too Many Requests", "fetch failed", "Blockhash not found", "timed out", "503"]) assert.equal(refusal(new Error(t)).refused, false, t); assert.ok(!/SECRET/.test(refusal(new Error("https://x.y/?api-key=SECRET 429")).why));
+  for (const t of ["429 Too Many Requests", "fetch failed", "Blockhash not found", "timed out", "503"]) assert.equal(refusal(new Error(t)).refused, false, t); for (const t of ["Transaction simulation failed: Attempt to debit an account but found no record of a prior credit.", "Transaction results in an account (0) with insufficient funds for rent", "InsufficientFundsForFee"]) assert.equal(refusal(new Error(t)).refused, true, t); assert.ok(!/SECRET/.test(refusal(new Error("https://x.y/?api-key=SECRET 429")).why));
 });
 
 const long = () => readPortfolio(K("long"), account("long").data), short = () => readPortfolio(K("short"), account("short").data);
@@ -131,6 +144,13 @@ test("a takeover that cannot be handed over (no blockhash) does not end the roun
 });
 
 test("a pool that trades by signed orders (version 8) is read like one of version 7, any other version is not", () => {
-  const b = Buffer.alloc(RC_CFG_SIZE, 1); b.writeUInt32LE(0x43524c50, 0); b[7] = 7; const seven = riskCfg(b); b[7] = 8; const { version, ...eight } = riskCfg(b), { version: old, ...rest } = seven; assert.deepEqual([old, version], [7, 8]); assert.deepEqual(eight, rest); assert.equal(b[7], 8, "the account that was read stays as it is");
-  for (const v of [0, 6, 9]) { b[7] = v; assert.throws(() => riskCfg(b)); }
+  const b = Buffer.alloc(RC_CFG_SIZE, 1); b.writeUInt32LE(0x43524c50, 0); b[7] = 7; const seven = parseRiskCfg(b); b[7] = 8; const { version, ...eight } = parseRiskCfg(b), { version: old, ...rest } = seven; assert.deepEqual([old, version], [7, 8]); assert.deepEqual(eight, rest); assert.equal(b[7], 8, "the account that was read stays as it is");
+  for (const v of [0, 6, 9]) { b[7] = v; assert.throws(() => parseRiskCfg(b)); }
+});
+
+test("the age of a PushFeed price counts from the last agreement, by the slot and by the clock that the feed keeps of it: a pusher keeps only its last post. After a halt of the chain an old price is old all the same", () => {
+  const T = 1_800_002_100n, of = (at: bigint, agreed: bigint, posts: bigint[], slot: number, unix = T) => { const b = Buffer.alloc(PF.FEED_SIZE); b.writeUInt32LE(0x32524650, 0); b.writeUInt32LE(0x41444650, 32); b.writeBigUInt64LE(4_043_627_307n, 8); b.writeBigUInt64LE(at, 24); b.writeBigUInt64LE(at, 104); b.writeBigUInt64LE(9n, 112); b.writeBigUInt64LE(3_430_000_000n, 512); b.writeBigUInt64LE(agreed, 536);
+    posts.forEach((made, i) => { const o = 120 + 40 * i; b.writeBigUInt64LE(4_000_000_000n, o); b.writeBigUInt64LE(T, o + 16); b.writeBigUInt64LE(made, o + 24); }); const r = pushPrice({ data: b, slot } as any, slot, unix); assert.ok(typeof r !== "string", String(r)); assert.equal(r.aggCount, 9n); return r.ageS; };
+  assert.equal(of(7297n, T - 7n, [7315n, 7297n, 7306n], 7315), 18n); assert.equal(of(7297n, T - 7n, [7315n, 7310n, 7306n], 7315), 18n, "all of them have posted again since, and agreed on nothing");
+  assert.equal(of(7306n, T - 3n, [7308n, 7297n, 7306n], 7308, T + 600n), 603n, "the chain stood still for ten minutes, one pusher is back: two slots, but 603 seconds");
 });

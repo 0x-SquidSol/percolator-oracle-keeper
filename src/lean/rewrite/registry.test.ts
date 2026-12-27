@@ -8,8 +8,9 @@ import { LOOK_MS, LOOK_OFFICIAL_MS, Registry, SCAN_MS, WAIT_MS } from "./registr
 const other = Keypair.generate().publicKey, row = (edit?: (b: Buffer) => void, pubkey: PublicKey = K("record")) => ({ pubkey, data: account("record", edit).data });
 type Accts = Partial<Record<"launcherCfg" | "market" | "relay", Acct | null>>;
 const read = (o: Accts = {}): Map<string, Acct | null> => new Map((["launcherCfg", "market", "relay"] as const).map((n) => [K(n).toBase58(), o[n] === undefined ? account(n) : o[n]!]));
+const later = (m: Map<string, Acct | null>, n = 1): typeof m => new Map([...m].map(([k, a]) => [k, a && { ...a, slot: a.slot + n }]));
 const made = (o = {}) => { const b = bench(), r = new Registry(pins(o), b.now, b.log); return { b, r }; };
-const served = (o: Accts = {}, edit?: (b: Buffer) => void) => { const { b, r } = made(); r.use(read({ market: null, relay: null })); r.scanResult([row(edit)]); r.use(read(o)); return { b, r, why: [...r.launches.values()][0]?.why ?? "", state: [...r.launches.values()][0]?.state }; };
+const served = (o: Accts = {}, edit?: (b: Buffer) => void) => { const { b, r } = made(); r.use(read({ market: null, relay: null })); r.scanResult([row(edit)]); r.use(read(o)); r.use(later(read(o))); /* (one answer alone refuses nobody) */ return { b, r, why: [...r.launches.values()][0]?.why ?? "", state: [...r.launches.values()][0]?.state }; };
 const put = (k: PublicKey, at: number) => (b: Buffer) => { k.toBuffer().copy(b, at); };
 
 test("a record of our launcher cfg with its market and relay is served, with everything it needs", () => {
@@ -34,7 +35,7 @@ test("a record of a strange launcher cfg, of another oracle class or that does n
   assert.equal([...r.launches.values()].filter((l) => l.state !== "refused").length, 0); assert.equal(r.wants().length, 1);
 });
 test("what is not there yet is waited for, and a node that is behind does not end a served market", () => {
-  for (const o of [{ market: null }, { relay: null }, { relay: account("relay", (b) => b.fill(0)) }, { relay: { ...account("relay"), data: Buffer.alloc(0), owner: other } }] as Accts[]) { const x = served(o); assert.equal(x.state, "wait"); x.r.use(read()); assert.equal(x.r.served.size, 1); x.r.use(read({ market: null, relay: null })); assert.equal(x.r.served.size, 1); }
+  for (const o of [{ market: null }, { relay: null }, { relay: account("relay", (b) => b.fill(0)) }, { relay: { ...account("relay"), data: Buffer.alloc(0), owner: other } }] as Accts[]) { const x = served(o); assert.equal(x.state, "wait"); x.r.use(later(read(), 2)); assert.equal(x.r.served.size, 1); x.r.use(read({ market: null, relay: null })); assert.equal(x.r.served.size, 1); }
   const x = served({ launcherCfg: null }); assert.equal(x.state, "served"); // the owner was known from the read before
 });
 test("the owner of the launcher is not known yet: a launch waits for it instead of being trusted", () => { const { r } = made(); r.scanResult([row()]); r.use(read({ launcherCfg: null })); assert.equal(r.served.size, 0); r.use(read()); assert.equal(r.served.size, 1); });
@@ -53,8 +54,14 @@ test("scans: at the start, when the count grows, slowly otherwise, again when a 
   r.scanResult([row(), row(put(other, 40), other), row(put(Keypair.generate().publicKey, 40), other)]); assert.equal(r.launches.size, 3); b.ms += 100_000; assert.equal(r.scanDue(), false); b.ms += SCAN_MS; assert.equal(r.scanDue(), true);
   r.scanResult(null); assert.equal(r.scanDue(), false); b.ms += 2_000; assert.equal(r.scanDue(), true); r.scanResult(null); b.ms += 2_000; assert.equal(r.scanDue(), false); assert.equal(r.stats.scanFails, 2);
 });
-test("a launch that never becomes a market is read for ten minutes, then only every five", () => {
-  const { b, r } = made(); r.use(read({ market: null, relay: null })); r.scanResult([row()]); assert.equal(r.wants().length, 3); r.use(read({ market: null, relay: null })); assert.equal(r.wants().length, 3); b.ms += WAIT_MS; assert.equal(r.wants().length, 3); r.use(read({ market: null, relay: null })); assert.equal(r.wants().length, 1); b.ms += SCAN_MS; assert.equal(r.wants().length, 3);
+test("one answer that says something against a launch refuses nobody: only a second one of a later bank does; a good one in between, and it is served", () => {
+  const { r } = made(), bad = (slot: number) => new Map([...read({ market: account("market", undefined, { owner: other }) })].map(([k, a]) => [k, a && { ...a, slot }])), at = account("market").slot, state = () => [...r.launches.values()][0].state; r.use(read({ market: null, relay: null })); r.scanResult([row()]);
+  r.use(bad(at)); assert.equal(state(), "wait"); assert.equal(r.wants().length, 3, "asked again at once"); r.use(bad(at)); assert.equal(state(), "wait", "the same bank says nothing new"); r.use(new Map([...read()].map(([k, a]) => [k, a && { ...a, slot: at + 1 }]))); assert.equal(state(), "served"); r.use(bad(at + 2)); assert.equal(state(), "served"); r.use(bad(at + 3)); assert.equal(state(), "refused");
+});
+test("a launch that never becomes a market is read in every round for ten minutes, then only every five; when more wait than there are places, less and less often", () => {
+  const { b, r } = made(), none = () => r.use(read({ market: null, relay: null })); none(); r.scanResult([row()]); assert.equal(r.wants().length, 3); for (let i = 0; i < 100; i++) { none(); b.ms += 5_000; assert.equal(r.wants().length, 3, `${i}`); } none(); b.ms += WAIT_MS; assert.equal(r.wants().length, 3); none(); assert.equal(r.wants().length, 1); b.ms += SCAN_MS; assert.equal(r.wants().length, 3);
+  const c = made(), all = Array.from({ length: 16 }, () => { const m = Keypair.generate().publicKey; return row(put(m, 40), m); }), look = () => { const w = c.r.wants(); c.r.use(new Map(w.map((k) => [k.toBase58(), null]))); return (w.length - 1) / 2; };
+  look(); c.r.scanResult(all); assert.equal(look(), 16); for (const s of [2, 4, 8, 16, 32, 60, 60]) { c.b.ms += s * 1_000 - 1; assert.equal(look(), 0, `${s} s`); c.b.ms += 1; assert.equal(look(), 16, `${s} s`); }
 });
 test("two hundred broken launches: a read never grows, the newest one is in the next read, and served markets keep their places", () => {
   const { b, r } = made(); r.use(read({ market: null, relay: null })); r.scanResult([row()]); r.use(read()); const crowd = Array.from({ length: 200 }, (_, i) => { const m = Keypair.generate().publicKey; return row((x) => { put(m, 40)(x); x.writeBigUInt64LE(BigInt(i), 144); }, m); }); r.scanResult([row(), ...crowd]); b.ms += LOOK_MS;
@@ -77,6 +84,11 @@ test("more markets than may be served: those with positions stay, whatever is la
   const { r } = served(), b = bench(), small = new Registry(pins(), b.now, b.log, 2), s = r.served.get(K("market").toBase58())!, mk = (oi: bigint) => ({ oiLong: oi, oiShort: oi, markPrice: 100_000_000n }) as any, m = new Map<string, any>();
   for (let i = 0; i < 40; i++) { small.served.set(`m${i}`, { ...s, key: `m${i}`, launchSlot: BigInt(i) }); m.set(`m${i}`, mk(i === 0 ? 1_000_000n : i < 39 ? 1n : 0n)); } // regression (audit K4): dust positions do not push a real market out
   const p = small.pick(m); assert.equal(p.cut, 38); assert.ok(p.list.some((x) => x.key === "m0")); assert.ok(p.list.some((x) => x.key === "m39"));
+});
+test("a market over the limit that was not read since somebody opened there: what the seats that we know hold counts", () => {
+  const { r } = served(), b = bench(), small = new Registry(pins(), b.now, b.log, 2), s = r.served.get(K("market").toBase58())!, m = new Map<string, any>();
+  for (let i = 0; i < 5; i++) { small.served.set(`m${i}`, { ...s, key: `m${i}`, launchSlot: BigInt(i) }); m.set(`m${i}`, { oiLong: 0n, oiShort: 0n, markPrice: 100_000_000n }); }
+  assert.ok(!small.pick(m).list.some((x) => x.key === "m0")); assert.ok(small.pick(m, () => false, (k) => (k === "m0" ? 20_000_000_000n : 0n)).list.some((x) => x.key === "m0"));
 });
 test("a market that is gone is dropped and a scan does not bring it back; a market of the manifest needs no launcher record", () => {
   const { r } = served(); r.drop(K("market").toBase58(), "gone"); r.scanResult([row()]); r.use(read()); assert.equal(r.served.size, 0);

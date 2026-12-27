@@ -6,7 +6,7 @@ import { fixed } from "./fixed.ts";
 import { jupiterV3 } from "./jupiter.ts";
 import { poolSource } from "./pool.ts";
 import { pythHermes } from "./pyth-hermes.ts";
-import type { SourceCache } from "./cache.ts";
+import { backoffMs, NO_PRICE, type SourceCache } from "./cache.ts";
 import type { Fetcher, RawQuote, Req, SourceCtx } from "./types.ts";
 
 export type Kind = SourceSpec["kind"];
@@ -26,6 +26,13 @@ export class SourceHub {
   private cache = new Map<Kind, { atMs: number; ids: string; results: Map<string, RawQuote | Error> }>();
   /** after an HTTP 429 a kind is left alone for this long (quotes already read keep ageing and are dropped at their maxAgeSec) */
   private backoffUntil = new Map<Kind, number>();
+  /** Jupiter's last price per token, however it failed since: value.ts lets it hold a pool's price for some minutes, by its own age */
+  private lastJup = new Map<string, RawQuote>();
+  private kept(id: string, v: RawQuote | Error): RawQuote | Error {
+    if (!(v instanceof Error)) { this.lastJup.set(id, v); return v; }
+    if (NO_PRICE.test(v.message)) { this.lastJup.delete(id); return v; }
+    const file = this.fileCache?.read(id)?.quote, own = this.lastJup.get(id); return (file && own ? (own.time > file.time ? own : file) : file ?? own) ?? v;
+  }
   /** `fileCache` (opt-in, PFP_SOURCE_CACHE_DIR): a per-host cache shared with the other pusher processes; unset = every process fetches on its own */
   constructor(private ctx: SourceCtx, private minIntervalMs: Record<Kind, number> = DEFAULT_MIN_INTERVAL_MS, private kindTimeoutMs = 8_000, private fileCache?: SourceCache) {}
 
@@ -82,7 +89,7 @@ export class SourceHub {
             new Promise<never>((_, rej) => { timer = setTimeout(() => rej(new Error(`${kind}: timed out`)), this.kindTimeoutMs); }),
           ]).finally(() => clearTimeout(timer));
           if ([...got.values()].some((v) => v instanceof Error && /HTTP 429/.test(v.message))) {
-            this.backoffUntil.set(kind, now + RATE_LIMIT_BACKOFF_MS);
+            const e = [...got.values()].find((v): v is Error => v instanceof Error && /HTTP 429/.test(v.message))!; this.backoffUntil.set(kind, now + backoffMs(e.message, now));
             // keep serving the last good quotes; they age out on their own
             if (c) got = new Map(reqs.map((r) => { const v = got.get(r.id), old = c.results.get(r.id); return [r.id, old && (!v || (v instanceof Error && /HTTP 429/.test(v.message))) ? old : v ?? new Error("no result")]; }));
           } else this.cache.set(kind, { atMs: now, ids, results: got });
@@ -97,7 +104,7 @@ export class SourceHub {
         }
       }
       let bad = failed;
-      for (const r of reqs) { const v = got.get(r.id) ?? new Error("no result"); results.set(r.id, v); if (v instanceof Error) bad ??= v; }
+      for (const r of reqs) { const v = got.get(r.id) ?? new Error("no result"); results.set(r.id, kind === "jupiter-v3" ? this.kept(r.id, v) : v); if (v instanceof Error) bad ??= v; }
       kinds.set(kind, { ok: !bad, ...(bad ? { err: bad.message } : {}), requests: reqs.length });
     }));
     const obs = new Map<string, Obs[]>();

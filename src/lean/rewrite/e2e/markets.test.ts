@@ -1,7 +1,7 @@
 /** Launched markets: found within seconds, hostile ones cost the others nothing, and what it costs in requests. */
 import assert from "node:assert/strict";
 import { Keypair } from "@solana/web3.js";
-import { FR, LC, RC, U, World, core, test, type Launched, type Trader } from "./world.js";
+import { FR, LC, OLD, RC, U, World, core, test, type Launched, type Trader } from "./world.js";
 import { isEmpty } from "../prices.js";
 
 const ops = (w: World, op: string, since = 0) => w.landed.filter((x) => x.ok && x.slot >= since && x.ops.includes(op));
@@ -31,7 +31,7 @@ test("the launch transaction can come in two parts: the market is served as soon
 });
 
 test("a launched market is served in full: funding, refresh, takeover, liquidation and its RiskController", {}, async () => {
-  const w = new World(), feed = w.feed("BTC", 100n * U), k = w.keeper({ userTakers: [w.taker(50_000n * U).pfl] }); await w.run(k, 20_000); const l = w.launch(feed); await w.run(k, 10_000);
+  const w = new World(OLD), feed = w.feed("BTC", 100n * U), k = w.keeper({ userTakers: [w.taker(50_000n * U).pfl] }); await w.run(k, 20_000); const l = w.launch(feed); await w.run(k, 10_000);
   const rc = w.controller(l, 100_000n * U), t0 = w.slot; await w.run(k, 20_000, () => ops(w, "risk_controller:2").length > 0); assert.ok(ops(w, "risk_controller:2").length > 0, w.lines.join("\n")); assert.ok(w.slot - t0 <= 40, "the controller is cranked within 16 s");
   // a holder through the controller: his record has to follow his position
   const h = w.trader(1_000n * U), m = w.M(l.market), P = w.ids; w.must([RC.feedCheck(P.risk_controller, { cfg: rc.cfg, market: l.market, relayCfg: l.relay, feed: l.feed.key }), RC.trade(P.risk_controller, { cfg: rc.cfg, percolator: P.percolator, dex: w.dex.publicKey, market: l.market, marketId: m.marketId, lpPortfolio: rc.lp.pfl, rcPda: RC.deriveRcPda(P.risk_controller, rc.cfg)[0], takerPortfolio: h.pfl, takerOwner: h.kp.publicKey, takerBuys: true, qty: 9n * U, limitPx: RC.NO_LIMIT, held: [] })], [h.kp]);
@@ -64,7 +64,7 @@ test("hostile launches next to good markets: they are left out or cost their own
   const failed = w.landed.filter((x) => !x.ok), spent = w.landed.filter((x) => x.slot > start).length, minutes = (w.slot - start) / 150; c.diagnostic(`15 min with 2 good and ${Object.keys(bad).length} hostile markets: ${(spent / minutes).toFixed(1)} tx/min, ${failed.length} failed on chain, good markets at most ${worst} bps from their feeds (steps of 20 to 30 bps), ${JSON.stringify(w.requests(60_000))} in the last minute`);
   assert.ok(worst <= 60n, `${worst} bps`); assert.ok(failed.length <= 2, JSON.stringify(failed)); assert.equal(k.stats.failed, 0); assert.ok(spent / minutes < 25);
   // it is said, and a good trader on the good markets is still protected
-  assert.match(k.health().reasons.join(), /cranks of \w+ fail/); const weak = w.trader(400n * U); w.trade(good[0].market, weak, maker, (3_800n * U * U) / w.M(good[0].market).markPrice); const f = w.landed.length; w.post(btc, (btc.price * 93n) / 100n); await w.run(k, 900_000, () => w.landed.slice(f).some((x) => x.ok && x.ops.includes("percolator:15"))); assert.ok(w.landed.slice(f).some((x) => x.ok && x.ops.includes("percolator:15")), w.lines.slice(-20).join("\n")); assert.equal(w.conserved(), 0n);
+  assert.match(k.health().reasons.join(), /not sure enough of its price/); const weak = w.trader(400n * U); w.trade(good[0].market, weak, maker, (3_800n * U * U) / w.M(good[0].market).markPrice); const f = w.landed.length; w.post(btc, (btc.price * 93n) / 100n); await w.run(k, 900_000, () => w.landed.slice(f).some((x) => x.ok && x.ops.includes("percolator:15"))); assert.ok(w.landed.slice(f).some((x) => x.ok && x.ops.includes("percolator:15")), w.lines.slice(-20).join("\n")); assert.equal(w.conserved(), 0n);
 });
 
 test("a crowd of launches with nothing behind them does not keep a good one waiting", {}, async () => {
@@ -88,7 +88,7 @@ for (const [n, open] of [[0, 0], [10, 0], [50, 0], [10, 10], [50, 50]] as const)
 });
 
 test("a side that a liquidation wiped out: traders and the pool are cleared at once, also when the request budget is used up, so that everybody can open again", {}, async () => {
-  const w = new World(), feed = w.feed("BTC", 100n * U), k = w.keeper({ takers: [], env: { LEAN_RPC_PER_MIN: "10" } }), l = w.launch(feed); await w.run(k, 20_000); w.buffer(l.market, 500n * U); // no takeover money: he is closed when he is broke
+  const w = new World(OLD), feed = w.feed("BTC", 100n * U), k = w.keeper({ takers: [], env: { LEAN_RPC_PER_MIN: "10" } }), l = w.launch(feed); await w.run(k, 20_000); w.buffer(l.market, 500n * U); // no takeover money: he is closed when he is broke
   const P = w.ids, rc = w.controller(l, 100_000n * U), rcTrade = (t: Trader, qty: bigint) => w.send([...(w.P(t).legs.length ? [core.refreshPortfolio(P.percolator, { dex: w.dex.publicKey, portfolio: t.pfl, markets: core.marketsOf(w.P(t)).map((x) => x.market) })] : []), core.refreshPortfolio(P.percolator, { dex: w.dex.publicKey, portfolio: rc.lp.pfl, markets: core.marketsOf(w.P(rc.lp)).map((x) => x.market) }),
     RC.feedCheck(P.risk_controller, { cfg: rc.cfg, market: l.market, relayCfg: l.relay, feed: l.feed.key }), RC.trade(P.risk_controller, { cfg: rc.cfg, percolator: P.percolator, dex: w.dex.publicKey, market: l.market, marketId: w.M(l.market).marketId, lpPortfolio: rc.lp.pfl, rcPda: RC.deriveRcPda(P.risk_controller, rc.cfg)[0], takerPortfolio: t.pfl, takerOwner: t.kp.publicKey, takerBuys: true, qty, limitPx: RC.NO_LIMIT, held: [] })], [t.kp]);
   const weak = w.trader(100n * U), other = w.trader(10_000n * U), first = rcTrade(weak, 8n * U); assert.ok(first.ok, `${first.code} ${first.logs.slice(-4).join("\n")}`); w.trade(l.market, weak, other, U / 10n); // the pool and another trader are on the other side of him

@@ -31,14 +31,15 @@ export function healthFileConfigFromEnv(env: Readonly<Record<string, string | un
 
 /** Write one snapshot. Returns true when the file was replaced. Never throws. */
 export async function writeHealthSnapshot(readHealth: () => Promise<string>, file: string, source: string, now: () => Date = () => new Date()): Promise<boolean> {
+  const tmp = `${file}.tmp-${process.pid}`;
   try {
     const health: unknown = JSON.parse(await readHealth());
-    const tmp = `${file}.tmp-${process.pid}`;
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(tmp, JSON.stringify({ writtenAt: now().toISOString(), source, health }, null, 1));
     fs.renameSync(tmp, file);
     return true;
   } catch {
+    try { fs.unlinkSync(tmp); } catch { /* it was never made */ }
     return false;
   }
 }

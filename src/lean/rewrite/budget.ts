@@ -16,7 +16,7 @@ export class Bucket {
 }
 
 /** What may still be asked when the bucket is this full. Urgent things (prices of markets with positions, liquidations, takeovers) never wait. */
-export const RESERVE = { emptyPrice: 0.15, scan: 0.2, refresh: 0.35, risk: 0.45, cleanup: 0.5 } as const;
+export const RESERVE = { small: 0.75, emptyPrice: 0.15, scan: 0.2, refresh: 0.35, risk: 0.45, cleanup: 0.5 } as const;
 export type Need = keyof typeof RESERVE;
 
 /** the markets of users get requests of their own (more than one transaction a round, portfolios read again, a faster pace) only when the bucket is this full, or in one round of USER_EVERY. Up to USER_FREE

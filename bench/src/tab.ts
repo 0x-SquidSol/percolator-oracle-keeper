@@ -1,0 +1,1 @@
+import { run } from "./run.js"; import { seats, takeovers } from "./crowds.js"; const [k, size, rate, x] = process.argv.slice(2); const r = await run(k === "seats" ? seats(size as any, +rate, { slow: x === "slow" }) : takeovers(size as any, +rate, { bounce: x === "bounce" })); console.log(JSON.stringify(r)); process.exit(0);

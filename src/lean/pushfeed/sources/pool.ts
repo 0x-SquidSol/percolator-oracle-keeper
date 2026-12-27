@@ -57,13 +57,16 @@ export function decodeTokenAccount(data: Buffer): { mint: string; amount: bigint
 
 /** What every supported pool comes down to. A = the pool's first token. `raw` = price as B atoms per A atom when the pool states it; without it the price is the reserve ratio. */
 export interface PoolView {
-  mintA: string; mintB: string; vaultA: string; vaultB: string; decA?: number; decB?: number; disabled?: boolean; raw?: number;
+  mintA: string; mintB: string; vaultA: string; vaultB: string; decA?: number; decB?: number; disabled?: boolean; raw?: number; /** nothing is for sale at this price: anybody can move it, for nothing */ dry?: boolean;
+  /** what lies at this price, [A, B] atoms: the price can not go far without somebody paying for these. Only for pools whose vaults also hold what is offered elsewhere */ depth?: [bigint, bigint];
   /** vault atoms that are not the pool's (fees owed) */ takeA: bigint; takeB: bigint; /** reserve that is priced but not in the vault (PumpSwap, signed) */ virtualB: bigint;
 }
 const none = { takeA: 0n, takeB: 0n, virtualB: 0n };
 const sqrtRaw = (q64: bigint) => (Number(q64) / 2 ** 64) ** 2;
+/** `liquidity` as if it reached over all prices (what it is worth beside the price; the vaults may hold more, far away from it) */
+const at = (liquidity: bigint, sqrtQ64: bigint) => ({ raw: sqrtRaw(sqrtQ64), dry: liquidity === 0n, depth: (sqrtQ64 > 0n ? [(liquidity << 64n) / sqrtQ64, (liquidity * sqrtQ64) >> 64n] : [0n, 0n]) as [bigint, bigint] });
 const cpmmView = (c: CpmmPool): PoolView => ({ ...none, mintA: c.mint0, mintB: c.mint1, vaultA: c.vault0, vaultB: c.vault1, decA: c.dec0, decB: c.dec1, disabled: !!(c.status & 4), takeA: c.fee0, takeB: c.fee1 });
-const whirlpoolView = (p: WhirlpoolPool): PoolView => ({ ...none, mintA: p.mintA, mintB: p.mintB, vaultA: p.vaultA, vaultB: p.vaultB, raw: sqrtRaw(p.sqrtPrice) });
+const whirlpoolView = (p: WhirlpoolPool): PoolView => ({ ...none, mintA: p.mintA, mintB: p.mintB, vaultA: p.vaultA, vaultB: p.vaultB, ...at(p.liquidity, p.sqrtPrice) });
 
 /** AMM v4 has no discriminator: owner program + exact size. Status 6 (SwapOnly) is the only one accepted: the order-book statuses keep part of the reserves outside the vaults. */
 export function decodeAmmV4(d: Buffer): PoolView {
@@ -73,7 +76,7 @@ export function decodeAmmV4(d: Buffer): PoolView {
 }
 export function decodeClmm(d: Buffer): PoolView {
   need(d, [CLMM_LEN], POOL_STATE_DISC, "a Raydium CLMM pool account");
-  return { ...none, mintA: pk(d, 73), mintB: pk(d, 105), vaultA: pk(d, 137), vaultB: pk(d, 169), decA: d[233]!, decB: d[234]!, raw: sqrtRaw(u128(d, 253)), disabled: !!(d[389]! & 16) };
+  return { ...none, mintA: pk(d, 73), mintB: pk(d, 105), vaultA: pk(d, 137), vaultB: pk(d, 169), decA: d[233]!, decB: d[234]!, ...at(u128(d, 237), u128(d, 253)), disabled: !!(d[389]! & 16) };
 }
 export function decodePumpSwap(d: Buffer): PoolView {
   need(d, PUMP_LENS, POOL_DISC, "a PumpSwap pool account");
@@ -88,11 +91,13 @@ export function pumpSwapHalted(d: Buffer): boolean {
 }
 export function decodeDlmm(d: Buffer): PoolView {
   need(d, [DLMM_LEN], LB_DISC, "a Meteora DLMM pair account");
-  return { ...none, mintA: pk(d, 88), mintB: pk(d, 120), vaultA: pk(d, 152), vaultB: pk(d, 184), disabled: d[82] !== 0, raw: (1 + d.readUInt16LE(80) / 10_000) ** d.readInt32LE(76) };
+  return { ...none, mintA: pk(d, 88), mintB: pk(d, 120), vaultA: pk(d, 152), vaultB: pk(d, 184), disabled: d[82] !== 0, raw: (1 + d.readUInt16LE(80) / 10_000) ** d.readInt32LE(76),
+    /* what lies at its price is in bin accounts of their own, which are not read: the vaults say nothing about it, so it counts for nothing (no user's token is priced from it) */ depth: [0n, 0n] };
 }
 export function decodeDammV2(d: Buffer): PoolView {
   need(d, [DAMM_LEN], POOL_DISC, "a Meteora DAMM v2 pool account");
-  return { ...none, mintA: pk(d, 168), mintB: pk(d, 200), vaultA: pk(d, 232), vaultB: pk(d, 264), raw: sqrtRaw(u128(d, 456)), disabled: d[481] !== 0 };
+  if (d[484]! > 1) throw new Error("a DAMM v2 pool of a kind whose price is not known here"); // collect_fee_mode: 0 and 1 are the ones with the price in sqrt_price
+  return { ...none, mintA: pk(d, 168), mintB: pk(d, 200), vaultA: pk(d, 232), vaultB: pk(d, 264), ...at(u128(d, 360) >> 64n, u128(d, 456)) /* (its liquidity has 64 more bits after the point) */, disabled: d[481] !== 0 };
 }
 
 export const DEXES: Record<DexName, { program: string; name: string; short: string; view: (data: Buffer) => PoolView }> = {
@@ -115,6 +120,7 @@ export function poolSpot(v: PoolView, leg: PoolLeg, vaults?: [bigint, bigint]): 
   const decA = aIsBase ? leg.baseDecimals : leg.quoteDecimals, decB = aIsBase ? leg.quoteDecimals : leg.baseDecimals;
   if ((v.decA !== undefined && v.decA !== decA) || (v.decB !== undefined && v.decB !== decB)) throw new Error(`${what} decimals differ from the pinned decimals`);
   if (v.disabled) throw new Error(`${what} swaps are disabled`);
+  if (v.dry) throw new Error(`${what} has no liquidity at its price`);
   let bPerA: number;
   if (v.raw !== undefined) {
     if (!(v.raw > 0)) throw new Error(`${what} has no price`);
@@ -147,7 +153,8 @@ export class PoolReader {
   private quoteSide = new Map<string, number>();
   /** longest window any leg needs (ms); samples older than this (plus the one that covers the window start) are pruned */
   constructor(private conn: PoolConn, private nowMs: () => number = Date.now, private keepMs = 60_000, /** getMultipleAccounts calls this reader may make per 10 s; unset = no limit */ private callsPer10s?: number,
-    /** how long a reading may stand in for the ones after it (at least the window itself); Infinity = until the next one, however long that takes */ private holdMs = 0) {}
+    /** how long a reading may stand in for the ones after it, when the limit does not make the rounds longer; Infinity = until the next one, however long that takes */ private holdMs = Infinity) {}
+  /** with a call limit: how long it takes to read all legs once */ private lapMs = 0;
 
   /** the calls of the last round are not paid off yet: a new round now would queue behind them */
   get resting(): boolean { return this.nowMs() < this.restUntilMs; }
@@ -184,6 +191,7 @@ export class PoolReader {
   async sample(legs: PoolLeg[], floor: ReadonlySet<string> = new Set(), shared: ReadonlySet<string> = new Set()): Promise<Map<string, Error | null>> {
     const every = new Map(legs.map((l) => [legKey(l), l]));
     const needsVaults = (key: string, l: PoolLeg) => floor.has(key) || l.dex === "raydium-cpmm" || l.dex === "raydium-amm-v4" || l.dex === "pumpswap";
+    if (this.callsPer10s) this.lapMs = Math.ceil([...every].reduce((n, [k, l]) => n + (needsVaults(k, l) ? 3 : 1), 0) / MAX_KEYS_PER_READ) * (10_000 / this.callsPer10s);
     const pick = this.affordable(every, (k, l) => (needsVaults(k, l) ? 3 : 1), shared), uniq = new Map([...every].filter(([k]) => pick.has(k)));
     const poolKeys = [...new Set([...uniq.values()].map((l) => l.pool))];
     if ([...uniq.values()].some((l) => l.dex === "pumpswap")) poolKeys.push(PUMPSWAP_GLOBAL);
@@ -223,7 +231,7 @@ export class PoolReader {
         }
         const price = poolSpot(view, l, amounts);
         if (!(price > 0) || !Number.isFinite(price)) throw new Error("pool price is not positive");
-        if (amounts) this.quoteSide.set(key, Number(reserves(view, ...amounts)[view.mintA === l.quoteMint ? 0 : 1]) / 10 ** l.quoteDecimals);
+        if (amounts) { const i = view.mintA === l.quoteMint ? 0 : 1, all = reserves(view, ...amounts)[i], near = view.depth?.[i] ?? all; this.quoteSide.set(key, Number(near < all ? near : all) / 10 ** l.quoteDecimals); }
         const arr = this.samples.get(key) ?? [];
         arr.push({ tMs, price });
         while (arr.length > 2 && arr[1]!.tMs < tMs - this.keepMs) arr.shift();
@@ -240,16 +248,16 @@ export class PoolReader {
   /** the quote-side reserve read in the latest round (whole quote tokens), undefined when its vaults were not read */
   quoteReserve(l: PoolLeg): number | undefined { return this.quoteSide.get(legKey(l)); }
 
-  /** Time-weighted average over [last - twapSec, last] where `last` is the newest sample: each read holds until the next, but no longer than holdMs:
+  /** Time-weighted average over [last - twapSec, last] where `last` is the newest sample: each read holds until the next, but no longer than holdMs and 1.5 times what one lap over all legs takes:
    * after a hole (a sleeping feed, an RPC outage) the last price from before it says nothing. Needs >= half the window covered. */
   twap(l: PoolLeg, twapSec: number): { price: number; timeSec: number; coverageSec: number } | Error {
     const arr = this.samples.get(legKey(l));
     if (!arr?.length) return new Error("no pool samples");
-    const last = arr[arr.length - 1]!.tMs, from = last - twapSec * 1000, hold = Math.max(twapSec * 1000, this.holdMs);
+    const last = arr[arr.length - 1]!.tMs, from = last - twapSec * 1000, hold = this.holdMs + 1.5 * this.lapMs;
     let acc = 0, w = 0;
     for (let i = 0; i < arr.length - 1; i++) {
       const a = Math.max(arr[i]!.tMs, from), b = Math.min(arr[i + 1]!.tMs, arr[i]!.tMs + hold);
-      if (b <= from) continue;
+      if (b <= from || b <= a) continue;
       acc += arr[i]!.price * (b - a); w += b - a;
     }
     if (w < (twapSec * 1000) / 2) return new Error(`pool TWAP window ${(w / 1000).toFixed(1)}s of ${twapSec}s (warming up or reads failing)`);

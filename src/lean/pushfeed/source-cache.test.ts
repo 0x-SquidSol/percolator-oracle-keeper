@@ -126,3 +126,27 @@ test("hub without a cache dir (env unset) behaves as before: every hub fetches o
   await hubA.fetch([p]); assert.equal(calls, 2, "in-process pacing as before");
   assert.equal(fs.readdirSync(os.tmpdir()).filter((x) => x.startsWith("pfp-sc-")).length, before);
 });
+
+test("cache: a refusal that says when the window opens again is waited for until then, not 10 s; a token without a price loses its old one", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pfp-reset-")), c = new SourceCache(dir), T0 = 1_800_000_000_000, sec = T0 / 1000;
+  c.store("j", { price: 5, time: sec }, T0);
+  c.store("j", new Error(`HTTP 429 reset=${sec + 3}`), T0);
+  assert.ok(c.lookup("j", 4_000, T0 + 3_400)); assert.equal(c.lookup("j", 4_000, T0 + 3_600), null, "asked again right after the window opened");
+  for (const reset of [sec + 900, sec - 5, 0]) { c.store("j", new Error(`HTTP 429 reset=${reset}`), T0); assert.ok(c.lookup("j", 4_000, T0 + 9_900), `${reset}`); assert.equal(c.lookup("j", 4_000, T0 + 10_100), null, "never longer than 10 s"); }
+  assert.equal(c.read("j")?.quote?.price, 5); c.store("j", new Error("jupiter: no price for mint"), T0); assert.equal(c.read("j")?.quote, undefined);
+});
+test("hub: a newer price in memory goes before an older one in the shared file", () => {
+  const c = new SourceCache(fs.mkdtempSync(path.join(os.tmpdir(), "pfp-newer-"))), hub = new SourceHub({ nowMs: () => 1_000_000 } as never, undefined, undefined, c) as any, bad = new Error("HTTP 500"); c.store("j", { price: 5, time: 900 }, 900_000); hub.lastJup.set("j", { price: 6, time: 950 }); assert.equal(hub.kept("j", bad).price, 6); hub.lastJup.set("j", { price: 4, time: 850 }); assert.equal(hub.kept("j", bad).price, 5); hub.lastJup.clear(); assert.equal(hub.kept("j", bad).price, 5);
+});
+test("hub: Jupiter's last price stays, with its own time, whatever goes wrong with it, with and without the shared file", async () => {
+  for (const shared of [true, false]) {
+    let now = 1_800_000_000_000, mode = "ok"; const M = "So11111111111111111111111111111111111111112";
+    const f = (async () => { if (mode === "down") throw new Error("socket hang up"); if (mode === "429") return new Response("", { status: 429, headers: { "x-ratelimit-reset": String(now / 1000 + 2) } }); return new Response(JSON.stringify(mode === "none" ? {} : { [M]: { usdPrice: 7 } }), { status: 200 }); }) as unknown as typeof fetch;
+    const hub = new SourceHub({ fetchFn: f, nowMs: () => now, timeoutMs: 1_000, hermes: { url: "https://h" }, jupiter: { url: "https://j" }, coingecko: { url: "https://c", plan: "demo" }, allowFixed: false }, undefined, undefined, shared ? new SourceCache(fs.mkdtempSync(path.join(os.tmpdir(), "pfp-kept-"))) : undefined);
+    const policy = { market: "X", feed: "f", class: "user", unitExp: -6, sources: [{ kind: "jupiter-v3", mint: M, maxAgeSec: 15 }], maxSpreadBps: 200, minSources: 2, moveBps: 10, heartbeatSec: 8 } as unknown as Policy;
+    const look = async (sec: number, m: string) => { now += sec * 1000; mode = m; return (await hub.fetch([policy])).obs.get("X")![0]!; };
+    assert.equal((await look(0, "ok")).time, 1_800_000_000);
+    for (const [sec, m] of [[20, "down"], [20, "429"], [100, "down"], [100, "429"]] as const) { const o = await look(sec, m); assert.equal(o.price, 7, `${shared} ${m}`); assert.equal(o.time, 1_800_000_000); }
+    assert.equal((await look(30, "ok")).time, 1_800_000_270); assert.equal((await look(30, "none")).price, undefined); assert.equal((await look(30, "down")).price, undefined, "a price it took back does not come again");
+  }
+});

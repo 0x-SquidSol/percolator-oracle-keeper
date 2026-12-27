@@ -161,7 +161,7 @@ export class UserFeeds {
   /** memory bound: the most-retried go first from `pending`, the oldest (unknown feeds before known) from `wakes` */
   private trim() {
     if (this.pending.size > PENDING_MAX) for (const [k] of [...this.pending].sort((a, b) => b[1].tries - a[1].tries || a[1].seenAt - b[1].seenAt).slice(0, this.pending.size - PENDING_MAX)) { this.pending.delete(k); this.rewalk = this.dirty = true; }
-    if (this.wakes.size > WAKES_MAX) for (const w of [...this.wakes.values()].sort((a, b) => Number(this.accepted.has(a.feed)) - Number(this.accepted.has(b.feed)) || a.at - b.at).slice(0, this.wakes.size - WAKES_MAX)) this.wakes.delete(w.sig);
+    if (this.wakes.size > WAKES_MAX) for (const w of [...this.wakes.values()].sort((a, b) => Number(this.accepted.has(a.feed)) - Number(this.accepted.has(b.feed)) || a.at - b.at).slice(0, this.wakes.size - WAKES_MAX)) { this.wakes.delete(w.sig); if (this.accepted.has(w.feed)) this.rewalk = this.dirty = true; }
   }
 
   /** the feed accounts of `items`, batched; accepted, refused for good, or (account not there yet) kept for later */
@@ -198,7 +198,10 @@ export class UserFeeds {
   private async checkWakes() {
     const now = this.nowSec();
     for (const w of [...this.wakes.values()]) if (now - w.at >= AWAKE_SEC) { this.wakes.delete(w.sig); this.dirty = true; }
-    const todo = [...this.wakes.values()].filter((w) => this.accepted.has(w.feed)).sort((a, b) => b.at - a.at).slice(0, WAKE_CHECKS_PER_POLL);
+    const soon = (a: Accepted) => this.used.has(a.event.f) || now - Math.max(a.createdAt, a.wokenAt ?? 0) < AWAKE_SEC / 2;
+    // anybody can write one: those of a feed that is awake anyway are not asked for, and of the others the newest and the oldest in turn, so that a crowd of new ones does not hide the real one
+    const known = [...this.wakes.values()].filter((w) => this.accepted.has(w.feed) && !soon(this.accepted.get(w.feed)!)).sort((a, b) => b.at - a.at), todo: Wake[] = [];
+    while (known.length && todo.length < WAKE_CHECKS_PER_POLL) { todo.push(known.shift()!); if (known.length) todo.push(known.pop()!); }
     if (!todo.length) return;
     const root = deriveRoot(this.o.programId)[0];
     const [info] = await this.o.conn.getMultipleAccountsInfo([root], "confirmed");
@@ -290,8 +293,10 @@ export class UserFeeds {
     }
     const read = new Set(todo), unread = new Set(bound.filter((b) => !read.has(b.market.toBase58())).map((b) => b.feed));
     this.live = live;
+    // a feed with more markets than one check reads has missed once when all of them were read, not never
+    const part = (f: string) => { if (!unread.has(f)) return 1; const l = new Set(bound.filter((b) => b.feed === f).map((b) => b.market.toBase58())); return [...l].filter((k) => read.has(k)).length / l.size; };
     const was = [...this.used.keys()].join(), next = new Map<string, number>([...used].map((f) => [f, 0]));
-    for (const [f, misses] of this.used) if (!used.has(f)) { if (unread.has(f)) next.set(f, misses); else if (misses < MISSES_ALLOWED) next.set(f, misses + 1); }
+    for (const [f, misses] of this.used) if (!used.has(f)) { const n = part(f); if (misses < MISSES_ALLOWED) next.set(f, misses + n); }
     this.used = next; if ([...next.keys()].join() !== was) this.dirty = true;
   }
 
