@@ -44,6 +44,8 @@ const GIVE_UP_MS = 9_000;
 const TICK_MS = 100, /** shorter than any slot */ SLOT_MS = 200, AGAIN_MS = 500, FAILED_MS = 300, /** the third is asked for a look when the first two have not done by then */ THIRD_MS = 300;
 /** orders that come faster than this share a question: a stranger who sends many must not use up the calls that the robots need too */
 const BATCH_MS = 500;
+/** what a provider showed of a pool that has no price counts for so long in the health text */
+const MUTE_MS = 60_000;
 
 /**
  * How many tokens a robot serves without a gap while nobody is at fault: at most so many, and in a look at most so many accounts of all of them together. A look needs two providers, and the mean three looks in 20 s: a provider
@@ -64,6 +66,10 @@ export function createPrices(env: Env, cfg: { providers: ProviderCfg[]; markets:
   const nodes = cfg.providers.map((p, i) => new Node(`node ${i + 1}`, env, p)), plans = nodes.map(() => new Plan()), rooms = new Rooms(env, cfg.devnet), now = () => env.now();
   let markets = new Map<string, MarketCfg>(), on = true, second = -1, askedAt = -Infinity;
   const open = new Set<Question>(), wanted = new Map<string, Question>(), lookedAt = new Map<string, number>(), newest = new Map<string, Reading>(), looks = new Map<string, Reading[]>(), naming = nodes.map(() => false), asking = nodes.map(() => false);
+  /** of each provider: the pools that had no price when it was asked last, why, and when that was (for the alarm only) */
+  const mute = nodes.map(() => new Map<string, { why: string; t: number }>());
+  /** a pool of this market that two providers have just shown without a price, and why */
+  const muted = (m: MarketCfg): [string, string][] => m.pools.flatMap((l) => { const by = mute.flatMap((x) => { const w = x.get(l.pool); return w && now() - w.t < MUTE_MS ? [w.why] : []; }); return by.length < 2 ? [] : [[l.pool, by[0]!] as [string, string]]; });
 
   const question = (m: MarketCfg, look: boolean): Question => ({ m, look, at: 0, from: look ? [0, 0, 0] : [], said: [[], [], []], next: [], done: [] });
   /** (who came in this very millisecond is served too) */
@@ -92,7 +98,7 @@ export function createPrices(env: Env, cfg: { providers: ProviderCfg[]; markets:
         while (!node.may()) { if (!on || !deep) return none(-1); await env.sleep(TICK_MS); }
         try { const p = await node.picture(keys.slice(k, k + node.most)); slot = p.slot; for (const [x, a] of p.at) at.set(x, a); } catch { return none(0); }
       }
-      for (const m of c.ms) { let s: Says | undefined; try { s = says(m, at, plan, deep); } catch (e) { if (!(e instanceof More)) throw e; if (again) { more.push(m); continue; } } use(m, s, slot); }
+      for (const m of c.ms) { let s: Says | undefined; try { s = says(m, at, plan, deep); } catch (e) { if (!(e instanceof More)) throw e; if (again) { more.push(m); continue; } } for (const l of m.pools) { const why = plan.mute.get(l.pool); if (why) mute[i]!.set(l.pool, { why, t: now() }); else mute[i]!.delete(l.pool); } use(m, s, slot); }
     };
     if (deep) for (const c of calls) await make(c); else await Promise.all(calls.map(make));
     if (more.length) await ask(i, more, deep, use, false);
@@ -143,7 +149,7 @@ export function createPrices(env: Env, cfg: { providers: ProviderCfg[]; markets:
     order: (id, side) => new Promise((done) => { prices.want(id); const q = wanted.get(id); if (q) q.done.push((r) => done(r && { px: r[side] })); else done(null); }),
     want(id) { const m = markets.get(id); if (on && m && !wanted.has(id)) wanted.set(id, question(m, false)); },
     fine: (pool) => [true, false].find((x) => plans.filter((p) => p.fine(pool) === x).length >= 2), last: (id) => newest.get(id), room: (id) => rooms.room(id),
-    health: () => JSON.stringify({ nodes: nodes.map((n) => ({ name: n.name, ok: n.ok, failed: n.failed, code: n.code })), markets: Object.fromEntries([...markets.keys()].map((k) => { const l = prices.last(k); return [k, { ageMs: l ? Math.round(now() - l.at) : null, room: Math.floor(rooms.room(k)) }]; })) }),
+    health: () => JSON.stringify({ nodes: nodes.map((n) => ({ name: n.name, ok: n.ok, failed: n.failed, code: n.code })), markets: Object.fromEntries([...markets].map(([k, m]) => { const l = prices.last(k), dead = muted(m); return [k, { ageMs: l ? Math.round(now() - l.at) : null, room: Math.floor(rooms.room(k)), ...(dead.length ? { dead: Object.fromEntries(dead) } : {}) }]; })) }),
     stop() { on = false; for (const q of wanted.values()) open.add(q); wanted.clear(); for (const q of [...open]) end(q, null); },
   };
   prices.set(cfg.markets); every(TICK_MS, tick);

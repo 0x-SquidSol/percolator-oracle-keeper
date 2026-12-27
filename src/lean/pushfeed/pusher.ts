@@ -164,7 +164,9 @@ export class PushFeedPusher {
     this.applyPolicies(); this.h.ticks++;
     try { await this.tickInner(res, nowMs, Math.floor(nowMs / 1000)); }
     catch (e) { res.error = errText(e); this.h.lastError = res.error; this.logOnce("fail:tick", pfp("FAIL", { stage: "tick", err: res.error })); }
-    this.h.at = new Date(this.now()).toISOString(); this.h.prices = JSON.parse(this.o.prices.health()) as unknown;
+    this.h.at = new Date(this.now()).toISOString(); const prices = JSON.parse(this.o.prices.health()) as { markets?: Record<string, { dead?: Record<string, string> }> }; this.h.prices = prices;
+    // of three pools the two others go on; of fewer there is no price, and once the mark is older than the market's maxStaleness anybody can end the market at it (price/README.md, "A dead pool")
+    for (const [market, x] of Object.entries(prices.markets ?? {})) if (x.dead && this.h.markets[market]) this.logOnce(`pool:${market}`, pfp("ALERT", { kind: "dead_pool", market, pools: Object.entries(x.dead).map(([pool, why]) => `${pool} ${why}`).join(", "), price: this.o.prices.mean(market) ? "goes_on" : "none" }));
     writeHealth(this.o.healthFile, this.h);
     return res;
   }

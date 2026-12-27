@@ -199,6 +199,13 @@ test("a transaction the chain rejected is reported, then the market is retried",
   assert.match(r.pusher.health.lastError, /failed on chain/); assert.equal(t.sent, 1);
   assert.ok(r.logs.some((l) => l.startsWith("PFP FAIL stage=post") && l.includes("failed on chain")));
 });
+test("a dead pool: an alarm that names market, pool and reason, and whether there still is a price; none when it lives again or for a market that is not served", async () => {
+  let dead: object = { P1: "nothing at its price", P2: "empty" }, px: number | undefined = 100; const r = rig(), alarms = () => r.logs.filter((l) => l.includes("dead_pool")); await r.pusher.init();
+  (r.pusher as unknown as { o: PusherOpts }).o.prices = { ...pricesOf(() => (px === undefined ? undefined : said(r.now.ms, px))), health: () => JSON.stringify({ markets: { M0: { ageMs: 1, room: 200, ...(Object.keys(dead).length ? { dead } : {}) }, gone: { dead: { P3: "empty" } } } }) };
+  await r.pusher.tick(); assert.deepEqual(alarms(), ['PFP ALERT kind=dead_pool market=M0 pools="P1 nothing at its price, P2 empty" price=goes_on']);
+  px = undefined; r.now.ms += 2_000; await r.pusher.tick(); assert.equal(alarms().length, 2); assert.ok(alarms()[1]!.endsWith("price=none")); r.now.ms += 2_000; await r.pusher.tick(); assert.equal(alarms().length, 2, "said once in 30 s"); r.now.ms += 30_000; await r.pusher.tick(); assert.equal(alarms().length, 3);
+  dead = {}; r.now.ms += 40_000; await r.pusher.tick(); assert.equal(alarms().length, 3); assert.deepEqual((JSON.parse(fs.readFileSync(path.join(r.dir, "health.json"), "utf8")) as { prices: { markets: object } }).prices.markets, { M0: { ageMs: 1, room: 200 }, gone: { dead: { P3: "empty" } } });
+});
 test("health file: per-market value, what the price package says, landed slot, skips, failures, payer balance; low balance alerts", async () => {
   const r = rig({ markets: 2, hashOverride: (i, h) => (i === 1 ? Buffer.alloc(32, 3) : h) }); r.conn.balance = 100_000_000; await r.pusher.init();
   await r.pusher.tick(); r.now.ms += 2000; await r.pusher.tick();
