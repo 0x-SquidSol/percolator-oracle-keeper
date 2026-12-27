@@ -23,6 +23,9 @@ const pk = (b: Buffer, o: number) => new PublicKey(b.subarray(o, o + 32)).toBase
 export class More extends Error {}
 class No extends Error {}
 const no = (why: string): never => { throw new No(why); };
+/** all of the pool was read, and it says that nobody can trade there now: switched off, or nothing in it at its price. (Any other No: what was read cannot be trusted) */
+class Dead extends No {}
+const dead = (why: string): never => { throw new Dead(why); };
 
 /** a pool's account, whatever its kind. A = its first token */
 interface View {
@@ -37,8 +40,8 @@ export interface Curve { liquidity: number; root: number; now: number; every?: n
 const is = (d: Buffer, len: number | number[], what?: Buffer) => { if (!([] as number[]).concat(len).includes(d.length) || (what && !d.subarray(0, 8).equals(what))) no("not such a pool"); };
 const plain = { takeA: 0n, takeB: 0n, virtualB: 0n, off: false };
 const VIEWS: Record<string, (d: Buffer) => View> = {
-  // status 6 (swaps only): in the others a part of the money lies in an order book
-  "raydium-amm-v4": (d) => { is(d, 752); return { ...plain, off: u64(d, 0) !== 6n, decA: Number(u64(d, 32)), decB: Number(u64(d, 40)), takeA: u64(d, 192), takeB: u64(d, 200), va: pk(d, 336), vb: pk(d, 368), a: pk(d, 400), b: pk(d, 432), fee: (1e6 * Number(u64(d, 176))) / Number(u64(d, 184)) }; },
+  // status 6 (swaps only): in the others a part of the money lies in an order book, so that it is not known whether such a pool is dead
+  "raydium-amm-v4": (d) => { is(d, 752); if (u64(d, 0) !== 6n) no("not only swaps"); return { ...plain, decA: Number(u64(d, 32)), decB: Number(u64(d, 40)), takeA: u64(d, 192), takeB: u64(d, 200), va: pk(d, 336), vb: pk(d, 368), a: pk(d, 400), b: pk(d, 432), fee: (1e6 * Number(u64(d, 176))) / Number(u64(d, 184)) }; },
   "raydium-cpmm": (d) => { is(d, 637, STATE); return { ...plain, va: pk(d, 72), vb: pk(d, 104), a: pk(d, 168), b: pk(d, 200), off: !!(d[329]! & 4), decA: d[331]!, decB: d[332]!, takeA: u64(d, 341) + u64(d, 357) + u64(d, 397), takeB: u64(d, 349) + u64(d, 365) + u64(d, 405), fee: { at: pk(d, 8), read: (c) => Number(u64(c, 12)) } }; },
   "raydium-clmm": (d) => { is(d, 1544, STATE); return { ...plain, a: pk(d, 73), b: pk(d, 105), va: pk(d, 137), vb: pk(d, 169), decA: d[233]!, decB: d[234]!, off: !!(d[389]! & 16), curve: { liquidity: Number(u128(d, 237)), root: q64(d, 253), now: d.readInt32LE(269), every: d.readUInt16LE(235) }, fee: { at: pk(d, 9), read: (c) => c.readUInt32LE(47) } }; },
   "orca-whirlpool": (d) => { is(d, 653, WHIRL); return { ...plain, a: pk(d, 101), va: pk(d, 133), b: pk(d, 181), vb: pk(d, 213), curve: { liquidity: Number(u128(d, 49)), root: q64(d, 65), now: d.readInt32LE(81), every: d.readUInt16LE(41) }, fee: d.readUInt16LE(45) }; },
@@ -76,13 +79,13 @@ export type At = ReadonlyMap<string, Account | null>;
 function readPool(l: PoolLeg, at: At, plan: Plan, deep: boolean): { px: number; base: number; quote: number; fee: number } {
   const get = (k: string, owner?: string): Buffer => { const a = at.get(k); if (a === undefined) throw new More(); if (!a || (owner && a.owner !== owner)) return no("not there"); return a.data; };
   const program = PROGRAMS[l.dex] ?? no("unknown kind"), v = VIEWS[l.dex]!(get(l.pool, program)), fresh = plan.learn(l.pool, v), first = v.a === l.baseMint && v.b === l.quoteMint;
-  if (!first && !(v.b === l.baseMint && v.a === l.quoteMint)) no("other tokens"); if (v.off) no("closed");
-  const decA = first ? l.baseDecimals : l.quoteDecimals, decB = first ? l.quoteDecimals : l.baseDecimals; if ((v.decA ?? decA) !== decA || (v.decB ?? decB) !== decB) no("other decimals");
-  if (l.dex === "pumpswap") { const g = get(PUMP_GLOBAL, program); if (g.length < 57 || !g.subarray(0, 8).equals(GLOBAL) || g[56]! & 0b11000) no("closed"); }
+  if (!first && !(v.b === l.baseMint && v.a === l.quoteMint)) no("other tokens");
+  const decA = first ? l.baseDecimals : l.quoteDecimals, decB = first ? l.quoteDecimals : l.baseDecimals; if ((v.decA ?? decA) !== decA || (v.decB ?? decB) !== decB) no("other decimals"); if (v.off) dead("closed");
+  if (l.dex === "pumpswap") { const g = get(PUMP_GLOBAL, program); if (g.length < 57 || !g.subarray(0, 8).equals(GLOBAL)) no("not PumpSwap's switch"); if (g[56]! & 0b11000) dead("closed"); }
   const vault = (k: string, mint: string, take: bigint) => { const d = get(k); if (d.length < 72 || pk(d, 0) !== mint) no("not its vault"); if (d[108] === 2) no("frozen"); return Number(u64(d, 64) - take); };
   let a = 0, b = 0, raw: number; const c = v.curve;
   if (!c || deep) { a = vault(v.va, v.a, v.takeA); b = vault(v.vb, v.b, v.takeB); }
-  if (c) { if (!(c.liquidity > 0 && c.root > 0)) no("nothing at its price"); raw = c.root ** 2; } else { if (!(a > 0 && b + Number(v.virtualB) > 0)) no("empty"); raw = (b + Number(v.virtualB)) / a; }
+  if (c) { if (!(c.liquidity > 0 && c.root > 0)) dead("nothing at its price"); raw = c.root ** 2; } else { if (!(a > 0 && b + Number(v.virtualB) > 0)) dead("empty"); raw = (b + Number(v.virtualB)) / a; }
   if (deep && fresh && c?.every) throw new More();
   if (deep && c) { const ticks = c.every ? stepAccounts(l.pool, v).flatMap((k) => { const s = at.get(k); if (s === undefined) throw new More(); return s && s.owner === program ? ticksOf(s.data, c.every!) : []; }) : [], even = evenLiquidity(c, ticks); a = Math.min(a, even / c.root); b = Math.min(b, even * c.root); }
   const bPerA = raw * 10 ** (decA - decB), px = first ? bPerA : 1 / bPerA; if (!(px > 0 && Number.isFinite(px))) no("no price");
@@ -93,11 +96,13 @@ export interface Says { /** USD of one token; undefined = there is none now (two
 /** what one picture says of a market; undefined = nothing. Throws More when it has to be asked again */
 export function says(m: MarketCfg, at: At, plan: Plan, deep = false): Says | undefined {
   try {
-    const usd = legs(m).includes(m.quote!) ? readPool(m.quote!, at, plan, false).px : 1; let more: More | undefined;
-    const all = m.pools.flatMap((l) => { try { const p = readPool(l, at, plan, deep), q = l.quoteMint === SOL ? usd : 1; return [{ ...p, px: p.px * q, usd: q }]; } catch (e) { if (e instanceof More) { more = e; return []; } throw e; } }); if (more) throw more;
+    const usd = legs(m).includes(m.quote!) ? readPool(m.quote!, at, plan, false).px : 1; let more: More | undefined, gone = 0;
+    const all = m.pools.flatMap((l) => { try { const p = readPool(l, at, plan, deep), q = l.quoteMint === SOL ? usd : 1; return [{ ...p, px: p.px * q, usd: q }]; } catch (e) { if (e instanceof More) { more = e; return []; } if (e instanceof Dead) { gone++; return []; } throw e; } }); if (more) throw more;
+    // a dead pool does not stop the others, as long as two are left (they must agree then); one alone never speaks for a token that has more
+    if (gone && all.length < 2) return undefined;
     const px = one(all.map((p) => p.px), m.maxSpreadBps);
-    // the smaller side twice: a pool without one of the two is swept for what little of it there is
-    const deeps = all.map((p) => 2 * Math.max(0, Math.min(p.base * p.px, p.quote * p.usd))).sort((x, y) => x - y), sum = (l: number[]) => l.reduce((n, x) => n + x, 0), depth = sum(deeps.slice(0, Math.floor(deeps.length / 2) + 1)), whole = sum(deeps);
+    // the smaller side twice: a pool without one of the two is swept for what little of it there is. A dead one counts with $0: a few dollars put in at any price make it one of three again, and then one of the others decides
+    const deeps = [...Array<number>(gone).fill(0), ...all.map((p) => 2 * Math.max(0, Math.min(p.base * p.px, p.quote * p.usd)))].sort((x, y) => x - y), sum = (l: number[]) => l.reduce((n, x) => n + x, 0), depth = sum(deeps.slice(0, Math.floor(deeps.length / 2) + 1)), whole = sum(deeps);
     return { ...(px === undefined ? {} : { px }), depth, share: whole > 0 ? depth / whole : 0, feeBp: Math.min(...all.map((p) => p.fee)) / 100 };
   } catch (e) { if (e instanceof More) throw e; return undefined; }
 }

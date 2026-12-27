@@ -71,4 +71,39 @@ test("no steps: it counts for what it states; $20 in one step of 0.5 % count for
   near(evenLiquidity(at(1, 5e9), []), 5e9); assert.ok(evenLiquidity(at(1.0001 ** 25.5, 4_000e6, 25), [[0, 4_000e6], [50, -4_000e6]]) < 60e6 * 10);
   const w = (from: number, to: number): Curve => ({ liquidity: 1e9, root: 1, now: 0, from, to }), l = evenLiquidity(w(1 / 1.0025, 1.0025), []); assert.ok(l > 0 && l < 0.03 * 1e9, `${l}`); assert.equal(evenLiquidity(w(1, 2), []), 0);
 });
+/** a constant-product pool of one token against USDC: `usd` on a side, the token at `px` */
+const cpmm = (w: World, base: PublicKey, usd: number, px: number, dec = 6): PoolLeg => {
+  const d = Buffer.alloc(637), [pool, a, b, cfg] = Array.from({ length: 4 }, () => Keypair.generate().publicKey) as [PublicKey, PublicKey, PublicKey, PublicKey], program = PROGRAMS["raydium-cpmm"]!; Buffer.from([247, 237, 227, 245, 215, 195, 222, 70]).copy(d);
+  for (const [k, o] of [[cfg, 8], [a, 72], [b, 104], [base, 168], [new PublicKey(USDC_MINT), 200]] as const) k.toBuffer().copy(d, o); d[331] = dec; d[332] = 6; const c = Buffer.alloc(236); c.writeBigUInt64LE(2_500n, 12);
+  for (const [k, v] of [[pool, { owner: program, data: d }], [cfg, { owner: program, data: c }], [a, coin(base, BigInt(Math.round((usd / px) * 10 ** dec)))], [b, coin(USDC_MINT, BigInt(Math.round(usd * 1e6)))]] as const) w.set(k.toBase58(), v);
+  return { dex: "raydium-cpmm", pool: pool.toBase58(), baseMint: base.toBase58(), quoteMint: USDC_MINT, baseDecimals: dec, quoteDecimals: 6 };
+};
+/** the ways a pool can be dead: its account and its two vaults still read as they should */
+const DEAD: Record<string, (w: World, l: PoolLeg) => World> = {
+  "switched off": (w, l) => changed(w, l.pool, (d) => { d[329] = 4; }),
+  empty: (w, l) => [72, 104].reduce((x, o) => changed(x, new PublicKey(w.get(l.pool)!.data.subarray(o, o + 32)).toBase58(), (d) => { d.writeBigUInt64LE(0n, 64); }), w),
+};
+for (const [how, kill] of Object.entries(DEAD)) test(`one of three pools ${how}: the two others go on when they agree, and it counts with $0; two of three, one of two or one of one: nothing`, () => {
+  const w: World = new Map(), t = Keypair.generate().publicKey, [a, b, c] = [cpmm(w, t, 100_000, 1), cpmm(w, t, 60_000, 1.01), cpmm(w, t, 30_000, 1.005)] as [PoolLeg, PoolLeg, PoolLeg], full = ask(market(a, b, c), w, true)!; near(full.px!, 1.005); near(full.depth, 180_000);
+  for (const deep of [false, true]) {
+    near(ask(market(a, b, c), kill(w, c), deep)!.px!, 1.005); near(ask(market(a, b, c), kill(w, a), deep)!.px!, 1.0075); near(ask(market(a, b, c), kill(w, b), deep)!.px!, 1.0025);
+    assert.equal(ask(market(a, b, c), kill(kill(w, a), b), deep), undefined, "one alone does not speak for three"); assert.equal(ask(market(a, b), kill(w, b), deep), undefined, "nor for two"); assert.equal(ask(market(a), kill(w, a), deep), undefined);
+    const far = cpmm(w, t, 60_000, 1.05); assert.ok(ask(market(a, far, c), w, deep)!.px, "three alive: the middle one"); assert.equal(ask(market(a, far, c), kill(w, c), deep)?.px, undefined, "the two that are left do not agree");
+  }
+  for (const [x, left] of [[a, 60_000], [b, 60_000], [c, 120_000]] as const) { const s = ask(market(a, b, c), kill(w, x), true)!, others = [a, b, c].filter((y) => y !== x).map((y) => ask(market(y), w, true)!.depth); near(s.depth, Math.min(...others)); assert.ok(Math.abs(s.depth / left - 1) < 0.02, `$${s.depth}`); near(s.share, Math.min(...others) / (others[0]! + others[1]!)); assert.ok(s.depth <= full.depth && s.feeBp === 25); }
+});
+test("one of three pools that cannot be read is not a dead one: away, of another program, of another token, too short, with a vault away, not its own or frozen: nothing", () => {
+  const w: World = new Map(), t = Keypair.generate().publicKey, legs = [cpmm(w, t, 100_000, 1), cpmm(w, t, 60_000, 1), cpmm(w, t, 30_000, 1)] as [PoolLeg, PoolLeg, PoolLeg], m = market(...legs), k = legs[2].pool, p = w.get(k)!, vault = new PublicKey(p.data.subarray(72, 104)).toBase58(); assert.ok(ask(m, w)!.px);
+  const wrong: World[] = [new Map(w).set(k, null), new Map(w).set(k, { ...p, owner: PROGRAMS["orca-whirlpool"]! }), new Map(w).set(k, { ...p, data: p.data.subarray(0, 600) }), changed(w, k, (d) => { d[0]! ^= 1; }), changed(w, k, (d) => { d[331] = 9; }), changed(w, k, (d) => { Keypair.generate().publicKey.toBuffer().copy(d, 168); }), new Map(w).set(vault, null), new Map(w).set(vault, coin(Keypair.generate().publicKey, 5n)), changed(w, vault, (d) => { d[108] = 2; })];
+  for (const [i, x] of wrong.entries()) for (const deep of [false, true]) assert.equal(ask(m, x, deep), undefined, `${i}`);
+  assert.equal(ask(m, changed(changed(w, k, (d) => { d[331] = 9; }), k, (d) => { d[329] = 4; })), undefined, "switched off, but not the pool it should be");
+});
+test("one of three is a real pool without liquidity at its price: dead. A Raydium v4 pool with an order book: not known, so nothing", () => {
+  const two = (w: World, leg: PoolLeg, px: number) => [0, 1].map(() => cpmm(w, new PublicKey(leg.baseMint), 50_000, px, leg.baseDecimals)), AT: Record<string, number> = { "raydium-clmm": 237, "orca-whirlpool": 49, "meteora-damm-v2": 360 };
+  for (const n of Object.keys(DEEP)) {
+    const { w, leg, m } = real(n), px = ask(m, w)!.px!, all = market(leg, ...two(w, leg, px)), dry = changed(w, leg.pool, (d) => { const o = AT[leg.dex]!; d.fill(0, o, o + 16); });
+    assert.equal(ask(m, dry), undefined, n); for (const deep of [false, true]) near(ask(all, dry, deep)!.px!, px, 1e-3);
+  }
+  const { leg, account } = fx("v4_wif_sol"), w = chain(), m = market(leg, ...two(w, leg, ask(market(leg), w)!.px!)); assert.ok(ask(m, w)!.px); assert.equal(ask(m, changed(w, account.address, (d) => { d.writeBigUInt64LE(1n, 0); })), undefined);
+});
 test("one pool: its price. Two: their mean when they agree. Three: the middle one", () => { assert.equal(one([5], 0), 5); assert.equal(one([100, 102], 200), 101); assert.equal(one([100, 102.1], 200), undefined); assert.equal(one([1, 100, 5_000], 200), 100); assert.equal(one([], 200), undefined); });
