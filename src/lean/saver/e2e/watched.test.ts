@@ -6,7 +6,8 @@ import { test } from "../../rewrite/e2e/world.js";
 import { Lanes } from "../lanes.js";
 import { Nodes } from "../nodes.js";
 import { Bench, Outsider } from "../outsider.js";
-import { closeWinner } from "../../rewrite/vendor/companions/orders.js";
+import { ALL, askClose, closeWinner } from "../../rewrite/vendor/companions/orders.js";
+import { Helper } from "../helper.js";
 import { prime } from "./machine.js";
 import { Sim, crankOf, type Habit } from "./sim.js";
 
@@ -40,4 +41,13 @@ test("DAY_SUM a key pays more than three SOL within a day: 1, with what is put i
 for (const [wait, to] of [[8, 2], [15, 2], [24, 2], [24, 0.5]]) test(`ROOM ${wait} slots after the last crank the reader knows how far the next one moves the mark, price at ${to}`, T, async (c) => {
   const s = new Sim(4), { w } = s; s.slotMs = [240, 240]; const p = await s.market("T0", 50_000); s.sit(p, 500, true, 20_000); s.sit(p, 500, false, 20_000); const o = new Outsider({ nodes: new Nodes([s.node({ takes: [1, 2] })], s.clock), pins: s.pins, log: () => undefined }); void o.run(new AbortController().signal); s.each.push(() => s.price(p, to)); await s.run(30); w.send([crankOf(w, p.l)]); await s.run(2); w.send([crankOf(w, p.l)]); const at = w.slot; await s.run(wait - 1); const k = p.l.market.toBase58(); void o.see(() => 0); await s.run(1);
   const x = o.pools.get(k)!, before = w.M(p.l.market).markPrice, ok = w.send([crankOf(w, p.l)]).ok, went = w.M(p.l.market).markPrice - before, says = x.pool.feed!.room!; c.diagnostic(`${w.slot - at} slots, seen at ${x.slot - at}: it says ${says}, it went ${went}`); assert.ok(ok); const d = Number(says) - Math.abs(Number(went)); assert.ok(Math.abs(d) <= Number(before) / 1_400, `${d}`);
+});
+test("CLOSES_LATE owners ask for a close on the chain: 1 when no helper runs, within the life of the first one, and 0 again a while after the last; 0 all the way when one runs, and for what nobody has to fill", T, async (c) => {
+  const go = async (helper: boolean, ask: { qty?: bigint; worst?: bigint; mute?: boolean } = {}): Promise<{ first: number; text: string; ends: number; open: number }> => {
+    const s = new Sim(21), { w } = s; s.slotMs = [240, 240]; const p = await s.market("T0", 50_000), l = Array.from({ length: 12 }, (_, i) => s.sit(p, 300, i % 2 === 0, 9_000)), all = l.filter((_, i) => i % 4 === 0), b = outsider(s); s.saver([s.node()]); if (helper) s.saver([s.node()], { perMin: 60, as: Helper }); await s.run(200); if (ask.mute) { (p.l.feed as { live?: boolean }).live = false; await s.run(80); }
+    const at = w.slot; let first = 0, text = ""; const hear = () => { const v = b.verdict(), x = v.reasons.find((y) => /asked for on the chain/.test(y)); assert.notEqual(v.code, 2, v.reasons[0]); if (x) { first ||= w.slot - at; if (parseInt(x) > (parseInt(text) || 0)) text = x; } return false; };
+    for (const x of all) { w.must([askClose(p.keys, { seat: x.seat, signer: x.kp.publicKey, qty: ask.qty ?? ALL, ...(ask.worst ? { worst: ask.worst } : {}) })], [x.kp]); await s.run(160, hear); } const open = all.filter((x) => s.open(x)).length; if (ask.mute) return { first, text, ends: 0, open }; await s.run(1_000, hear); return { first, text, ends: b.verdict().code, open };
+  };
+  const [none, one, limit] = [await go(false), await go(true), await go(false, { worst: 1n })]; c.diagnostic(`nobody: after ${none.first} slots, ${none.text}`); assert.equal(none.open, 3); assert.ok(none.first && none.first <= 160, `${none.first}`); assert.match(none.text, /^3 close/); assert.equal(none.ends, 0, "over"); assert.equal(one.open, 0); assert.equal(one.first, 0, one.text); assert.match(limit.text, /^3 close/, "with a limit that holds, as the page sends it");
+  for (const [what, ask] of [["one unit", { qty: 1n }], ["at a price that does not come", { worst: 1_000n * 1_000_000n }], ["the pushers are silent", { mute: true }]] as const) { const x = await go(false, ask); assert.equal(x.open, 3); assert.equal(x.first, 0, `${what}: ${x.text}`); }
 });
