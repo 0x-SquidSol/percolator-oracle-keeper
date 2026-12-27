@@ -7,7 +7,7 @@
  * Outside of that (two providers wrong or away) the answer is: no price.
  */
 import { Node, type Env, type Picture, type ProviderCfg } from "./nodes.ts";
-import { More, Plan, says, SHARED, type MarketCfg, type Says } from "./pools.ts";
+import { legs, More, Plan, says, SHARED, type MarketCfg, type Says } from "./pools.ts";
 import { Rooms, ROOM_MS } from "./room.ts";
 import { strike } from "./strike.ts";
 export type { Env, ProviderCfg } from "./nodes.ts";
@@ -68,8 +68,8 @@ export function createPrices(env: Env, cfg: { providers: ProviderCfg[]; markets:
   const open = new Set<Question>(), wanted = new Map<string, Question>(), lookedAt = new Map<string, number>(), newest = new Map<string, Reading>(), looks = new Map<string, Reading[]>(), naming = nodes.map(() => false), asking = nodes.map(() => false);
   /** of each provider: the pools that had no price when it was asked last, why, and when that was (for the alarm only) */
   const mute = nodes.map(() => new Map<string, { why: string; t: number }>());
-  /** a pool of this market that two providers have just shown without a price, and why */
-  const muted = (m: MarketCfg): [string, string][] => m.pools.flatMap((l) => { const by = mute.flatMap((x) => { const w = x.get(l.pool); return w && now() - w.t < MUTE_MS ? [w.why] : []; }); return by.length < 2 ? [] : [[l.pool, by[0]!] as [string, string]]; });
+  /** a pool that this market needs, and that two providers have just shown without a price, and why */
+  const muted = (m: MarketCfg): [string, string][] => legs(m).flatMap((l) => { const by = mute.flatMap((x) => { const w = x.get(l.pool); return w && now() - w.t < MUTE_MS ? [w.why] : []; }); return by.length < 2 ? [] : [[l.pool, by[0]!] as [string, string]]; });
 
   const question = (m: MarketCfg, look: boolean): Question => ({ m, look, at: 0, from: look ? [0, 0, 0] : [], said: [[], [], []], next: [], done: [] });
   /** (who came in this very millisecond is served too) */
@@ -98,7 +98,7 @@ export function createPrices(env: Env, cfg: { providers: ProviderCfg[]; markets:
         while (!node.may()) { if (!on || !deep) return none(-1); await env.sleep(TICK_MS); }
         try { const p = await node.picture(keys.slice(k, k + node.most)); slot = p.slot; for (const [x, a] of p.at) at.set(x, a); } catch { return none(0); }
       }
-      for (const m of c.ms) { let s: Says | undefined; try { s = says(m, at, plan, deep); } catch (e) { if (!(e instanceof More)) throw e; if (again) { more.push(m); continue; } } for (const l of m.pools) { const why = plan.mute.get(l.pool); if (why) mute[i]!.set(l.pool, { why, t: now() }); else mute[i]!.delete(l.pool); } use(m, s, slot); }
+      for (const m of c.ms) { let s: Says | undefined; try { s = says(m, at, plan, deep); } catch (e) { if (!(e instanceof More)) throw e; if (again) more.push(m); else use(m, undefined, 0); continue; } for (const l of legs(m)) { const why = plan.mute.get(l.pool); if (why) mute[i]!.set(l.pool, { why, t: now() }); else mute[i]!.delete(l.pool); } use(m, s, slot); }
     };
     if (deep) for (const c of calls) await make(c); else await Promise.all(calls.map(make));
     if (more.length) await ask(i, more, deep, use, false);
@@ -108,6 +108,8 @@ export function createPrices(env: Env, cfg: { providers: ProviderCfg[]; markets:
   const others = (q: Question, i: number) => Math.max(...q.said.map((w, k) => (k === i ? -Infinity : (w.at(-1)?.t ?? -Infinity))));
   /** more of one voice alone never makes a price: one that has spoken is asked again only after somebody else. (One without a limit may be two words ahead: they lie on both sides of the other's then) */
   const useful = (q: Question, i: number) => { const own = q.said[i]!, last = own.at(nodes[i]!.limited ? -1 : -2); return last ? others(q, i) >= last.t : !own.length || others(q, i) > -Infinity; };
+  /** the next look at a market that has had no price for a whole round: with the looks at the others, so that it costs no call of its own. (While it is young it is asked again at once: two pools may stand apart for a moment) */
+  const round = (q: Question) => { const from = Math.floor(q.at / 1_000) * 1_000; return from + (Math.floor((now() - from) / READ_MS) + 1) * READ_MS; };
   const tick = () => {
     const t = now(), s = Math.floor(t / 1_000);
     // on the second, so that the looks at many markets share their calls
@@ -127,6 +129,7 @@ export function createPrices(env: Env, cfg: { providers: ProviderCfg[]; markets:
       void ask(i, [...new Map(due.map((q) => [q.m.id, q.m])).values()], false, (m, said, slot) => {
         for (const q of due) if (q.m.id === m.id) {
           const behind = q.from[i]! - slot; q.next[i] = now() + (slot < 0 ? TICK_MS : !slot ? FAILED_MS : behind > 0 ? Math.min(1_000, Math.max(TICK_MS, behind * SLOT_MS)) : AGAIN_MS);
+          if (q.look && slot > 0 && said?.px === undefined && now() - q.at >= READ_MS) q.next[i] = round(q);
           if (said?.px !== undefined && slot > 0 && behind <= 0) { q.said[i]!.push({ t, px: said.px }); settle(q); }
         }
       }).finally(() => { asking[i] = false; });

@@ -71,7 +71,8 @@ const FINE = 12;
 /** the accounts that a look at this token needs at most (and three for a pool with fine steps: its depth, read once a minute, takes 14 to 80), without the two that all tokens share (SHARED: what SOL costs, PumpSwap's switch); a feed names three pools at most, so none needs more than DEAREST */
 export const accountsOf = (m: Pick<MarketCfg, "pools">, fine: (pool: string) => boolean = () => false): number => m.pools.reduce((n, l) => n + (curved(l.dex) && !fine(l.pool) ? 1 : 3), 0);
 export const SHARED = 2, DEAREST = 9;
-const legs = (m: MarketCfg): PoolLeg[] => [...m.pools, ...(m.quote && m.pools.some((p) => p.quoteMint === SOL) ? [m.quote] : [])];
+/** all that a price of this market is read from: its pools, and what SOL costs when one of them is in SOL */
+export const legs = (m: MarketCfg): PoolLeg[] => [...m.pools, ...(m.quote && m.pools.some((p) => p.quoteMint === SOL) ? [m.quote] : [])];
 
 export type At = ReadonlyMap<string, Account | null>;
 /** `dead`: the picture is whole, and shows that nobody can trade in this pool now: it is closed, empty, frozen or without liquidity at its price. That is no fault of the picture (`No`) */
@@ -99,9 +100,11 @@ export interface Says { /** USD of one token; undefined = there is none now (two
 /** what one picture says of a market; undefined = nothing. Throws More when it has to be asked again */
 export function says(m: MarketCfg, at: At, plan: Plan, deep = false): Says | undefined {
   try {
-    const sol = legs(m).includes(m.quote!) ? readPool(m.quote!, at, plan, false) : undefined, usd = sol ? sol.px : 1; let more: More | undefined; if (sol?.dead) return undefined;
-    const said = (l: PoolLeg, why?: string) => { if (why) plan.mute.set(l.pool, why); else plan.mute.delete(l.pool); };
-    const all = m.pools.flatMap((l) => { try { const p = readPool(l, at, plan, deep), q = l.quoteMint === SOL ? usd : 1; said(l, p.dead); return [{ ...p, px: p.px * q, usd: q }]; } catch (e) { if (e instanceof More) { more = e; return []; } if (e instanceof No) said(l, e.message); throw e; } }); if (more) throw more;
+    let more: More | undefined, bad = false;
+    // every one is looked at, also when one before it gives no price: else what was said of the others stays as it was
+    const read = (l: PoolLeg, steps: boolean): Pool | undefined => { try { const p = readPool(l, at, plan, steps); if (p.dead) plan.mute.set(l.pool, p.dead); else plan.mute.delete(l.pool); return p; } catch (e) { if (e instanceof More) more = e; else if (e instanceof No) { bad = true; plan.mute.set(l.pool, e.message); } else throw e; return undefined; } };
+    const needsSol = legs(m).includes(m.quote!), sol = needsSol ? read(m.quote!, false) : undefined, usd = sol ? sol.px : 1;
+    const all = m.pools.flatMap((l) => { const p = read(l, deep), q = l.quoteMint === SOL ? usd : 1; return p ? [{ ...p, px: p.px * q, usd: q }] : []; }); if (more) throw more; if (bad || sol?.dead) return undefined;
     // a dead pool has no vote. But one pool never speaks for a feed of two or three: whoever empties the deep one, or pushes it past its last step, would set the price with a small one, against positions that both let be opened
     const live = all.filter((p) => !p.dead), alive = live.length === all.length; if (!alive && live.length < 2) return undefined;
     const px = one(live.map((p) => p.px), m.maxSpreadBps);
