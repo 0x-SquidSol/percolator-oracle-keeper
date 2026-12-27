@@ -18,7 +18,7 @@ It refuses to start when an RPC endpoint does not report the expected genesis (m
 | var | meaning |
 |---|---|
 | `PFP_PROVIDERS` | file with the three providers of the tokens' pools (`../price/settings.ts`): `[{"url": "https://...", "header": "x-api-key", "keyFile": "/...", "maxAccounts": 100}, ...]`. No key in a url |
-| `PFP_RPC_URL` (+ `PFP_RPC_FALLBACKS`, comma list) | devnet RPC for reads and sends; the genesis is checked at start and before each switch |
+| `PFP_RPC_URL` (+ `PFP_RPC_FALLBACKS`, comma list) | devnet RPC for reads and sends; the genesis is checked at start and before each switch. The next one takes over after two failed calls in a row, and when the one in use is 30 slots or more behind it: a node that has stopped following the chain answers every call. That is looked at when the chain's clock is more than 10 s behind ours, every 30 s at most |
 | `PFP_EXPECT_GENESIS` | another expected genesis (local validator); mainnet's is refused |
 | `PFP_KEYPAIR`, `PFP_PROGRAM_ID`, `PFP_SET` | key file, PushFeed program, set |
 | `PFP_RELAY_PROGRAM`, `PFP_CORE_PROGRAM` | FeedRelay and Core of the stack: which feeds a market reads (`PFP_ADAPTER_PROGRAM` instead of the first for a stack with OracleAdapter) |
@@ -59,12 +59,12 @@ The command says what it took: `PFP LIST from=... file=... lastChange=... places
 **What an old copy loses.** Tokens that got a place after it was written are not on it. They are in the log, so the robot knows them, and they wait: those with positions first, then who has been awake for longest. With room they have a place at once. In a full house they have none **in this robot**, with positions or not, until somebody on the copy who has ended is gone (eleven checks, about eleven minutes); if nobody on it has ended, for as long as that lasts. The other two robots serve them all the while, so they keep their price as long as both run. `leftWithout` names them, and `ofThemWithPositions` those that must not be without: if there are any, move the state file away and give it a newer list before the start.
 
 ## Time
-The program compares a post's time with the chain's clock, which can be far from ours. The robot reads that clock every beat and gives a time as many seconds before it as the price is old. More than 10 s apart: `ALERT kind=clock_apart`. A price that would be older than the set's `maxAgeSecs` when it lands is not posted.
+The program compares a post's time with the chain's clock, which can be far from ours. The robot reads that clock every beat and gives a time as many seconds before it as the price is old. More than 10 s apart: `ALERT kind=clock_apart`. When the machine's clock is set back the robot's own goes on, a tenth slower until the two are one again (`onward` in `../price/settings.ts`): so no beat and no look waits for the old time to come round, and the alert stands until then (50 minutes after a step of five). A price that would be older than the set's `maxAgeSecs` when it lands is not posted.
 
 ## Logs, health, audit
 - Every line is `PFP <EVENT> k=v ...`: START, SKIP (`no_price`, `too_old`, `allowlist`, `feed_mismatch`, `paused`, `key_inactive`), DRYRUN, POST, LAND, FAIL, PRICE, ALERT (`dead_pool`: a pool of this market that nobody can trade in, `price=goes_on` or `none`, ../price/README.md; `low_balance`, `key_not_live`, `setpolicy_pending`, `entry_skipped_onchain`, `clock_apart`, `clock_unread`), FEED, REFUSE, WAKE, WAIT (tokens without a place), POLICIES, RPC, LUT, STOP. The same SKIP or ALERT at most every 30 s.
 - Nobody else's text is written anywhere: of an error only its number, or node's own word for a failed connection.
-- Health: `prices` (the three nodes with answers, failures and the last code; age of each market's reading), `clockBehindSec`, and per market `lastValue`, `lastLandedSlot`, `skips`, `consecutiveFailures`, `lastReason`.
+- Health: `prices` (the three nodes with answers, failures and the last code; age of each market's reading), `clockBehindSec` (null: the chain was not read at the last beat), `consecutiveReadFailures` and `lastReadAt` (beats that could not read the chain, and when one last could), `lastError` with `lastErrorAt` (they stay when all is well again), and per market `servable` (false while the chain is not read), `lastValue`, `lastLandedSlot`, `skips`, `consecutiveFailures`, `lastReason`.
 - Audit: `digest = sha256(JCS({v, pusher, tickSec, markets}))` goes into the Post; the document is one line in `$PFP_ARCHIVE_DIR/<first 8 hex of digest>.jsonl`.
 - Landing is read from the feed on a later beat. A `Post` whose blockhash is older than 25 s is not sent (with slots of 200 ms it would not land).
 

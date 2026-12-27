@@ -9,7 +9,8 @@ export interface MarketHealth {
 }
 export interface HealthDoc {
   startedAt: string; at: string; pusher: string; keyIdx: number | null; dryRun: boolean; tickMs: number; ticks: number;
-  payerLamports: number | null; payerLow: boolean; consecutiveTxFailures: number; txLanded: number; txFailed: number; lastError: string;
+  payerLamports: number | null; payerLow: boolean; consecutiveTxFailures: number; txLanded: number; txFailed: number; /** the last error, and when that was: it stays when all is well again */ lastError: string; lastErrorAt: string | null;
+  /** beats one after the other that could not read the chain, and when one last could */ consecutiveReadFailures: number; lastReadAt: string | null;
   /** seconds that the chain's clock is behind ours at the last read; negative = ahead; null = not read */ clockBehindSec: number | null;
   /** what the price package says of its providers and markets */ prices: unknown; /** who has a place, who waits for one, and is there room for a new token (user-feeds.ts, `places`) */ tokens: unknown; markets: Record<string, MarketHealth>;
 }
