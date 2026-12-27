@@ -68,6 +68,17 @@ Above that they are closed too, later: 200 at 120 a minute took 82 slots. With m
 
 Winners of a pool past its stop: with 400 small ones beside a large one, at 120 a minute, one of them is served within 8 slots all the time, the large one is marked after 4 and closed after 23 (`CROWD_WINS`). To close all 400 takes many minutes; the mark waits meanwhile. Small seats on the pool's own side, 400 and 600 of them, with somebody who opens more elsewhere all the time: 19 to 21 slots (`REVIEW_S1`; 1,303 with the head before).
 
+**Closes that owners ask for on the chain** (op 15) end after 150 slots, and only the owner's own account shows them. So the helper does not wait for its round: every few seconds one list shows it all seats on which a close is open, whatever the number of seats and markets, and it reads and sends for those alone, with three quarters of its requests at most. When there are more than it can send for, the largest go first, by what is to be closed and not by the position behind it. Slots until each was filled, one asked after the other (`HELP_SEATS`, `HELP_UNITS`, `HELP_IDLE` and the runs of the pull request):
+
+| | 60 requests a minute | 120 |
+|---|---|---|
+| 400 seats, owners ask one after the other | filled after 20 to 61 slots | 22 to 41 |
+| the same beside a stranger with 40 seats who asks for one unit each, again and again | 29 to 67 | 43 to 55 |
+| the same, he asks for $1.50 each | 78 to 112 | 89 to 96 |
+| 400 launched markets that nobody trades | 30 to 87 | 22 to 83 |
+
+Of the launched markets in which nobody holds a position a round reads 100 at 60 requests a minute, 200 at 120, in turns. With more of them than that the mark of such a market follows its feed later: with 400 at 60 a minute after some two minutes.
+
 ## How many requests it needs
 One pool of $50,000 past its stop, one saver, one node that refuses everything above the rate, slots of 240 ms. "Served": the longest time without one of the winners being marked or closed. "Over": slots until the pool was well again.
 
@@ -141,7 +152,7 @@ Configs of our launcher are found on the chain: only the launcher's upgrade auth
 ## What strangers can cost us
 Small markets: with 60 markets of $5 each whose prices never rest, at 120 requests a minute, the large pool is served within 20 slots instead of 5 (`TINY` has 40 of them). Each market with a position takes 6 of the 100 places of a request in every look, so 150 of them already take the whole rate of 120 a minute. A limit on the number of markets at the launch keeps that away.
 
-Everything the helper does is paid with 0.000005 SOL a transaction, and never more often than its rate allows. A stranger who wants to cause work pays more himself: a launch, a trade, or the fee of his own wish. A creator who closes his token account after each payout gets a new one only when $5 of fees wait.
+Everything the helper does is paid with 0.000005 SOL a transaction, and never more often than its rate allows. A stranger who wants to cause work pays more himself: a launch, a trade, or the fee of his own wish. Nor does his work keep the closes of others waiting for long (above). A creator who closes his token account after each payout gets a new one only when $5 of fees wait.
 
 ## Settings
 `LEAN_KEEPER`, `LEAN_MANIFEST`, `LEAN_CLUSTER`, `LEAN_RPC_URL`, `LEAN_RPC_FALLBACKS`, `LEAN_RPC_PER_MIN` (for each node; saver: 120 or more), `LEAN_KEYPAIR`, `LEAN_LIVE` or `--live` (else nothing is signed or sent, and its node simulates each transaction: the log says `SENT … | DRY` or `REFUSED`), `LEAN_FEE_MAX`, `LEAN_FEE_DAY_SOL` (1: what a key may pay above the lowest fee in a day), `LEAN_HEALTH_FILE`; outsider: `LEAN_WATCH_KEYS`, `LEAN_PAYER_WARN_SOL`, `LEAN_PAYER_CRIT_SOL`, `LEAN_PAYER_DAY_SOL` (2).
@@ -174,7 +185,7 @@ Nothing here decides whether somebody is served. A restart loses nothing.
 | `Nodes.calls`, `Nodes.asked` | how many requests were made |
 | `Purse.any`, `Purse.kept`, `Purse.ms` | what is left for fees above the lowest, and when that was counted last |
 | `Lanes.is`, `Lanes.at`, `Lanes.each` | the workers of now, the node of the helper, and how to end each |
-| `Helper.records`, `Helper.counts`, `Helper.stale`, `Helper.pays` | the launcher's records, how many it counts, records that say too much, payouts: all read anew in each round |
+| `Helper.records`, `Helper.counts`, `Helper.stale`, `Helper.pays`, `Helper.turn` | the launcher's records, how many it counts, records that say too much, payouts, the markets without positions whose turn it is: all anew in each round |
 | `Outsider.seen`, `Outsider.sol`, `Outsider.beganMs`, `Outsider.learntMs` | what is wrong, for how long in sum, and in which slot its market was judged last; the balances of the keys and what they paid within a day; when the markets were listed last |
 | `Bench.seen` | when each market was read last by any of its nodes; a market is never forgotten, also when a worker begins anew |
 | `Outsider.keys`, `Outsider.warn`, `Outsider.crit`, `Outsider.day`, `Outsider.drains`, `Drains.had`, `Drains.bare`, `Drains.falling`, `Drains.unlocked` | settings; how much each loss buffer had within the last hour, and who has a position and next to nothing locked for it |
