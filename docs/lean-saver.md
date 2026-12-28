@@ -67,6 +67,18 @@ A seat that is calm costs nothing: its owner alone can change it, and the list s
 
 Above that they are closed too, later: 200 at 120 a minute took 82 slots. With more than **400 seats** that have a position, on all markets together, the outsider says 1. The limit for the launch should be there.
 
+These numbers are for seats in one market. **The number of markets that fall together counts too**: each needs a mark of its own about every 25 slots, and only two to four of them fitted into one transaction. The same 160 seats, with $4,000 of positions in all, spread over more markets, whose prices all fall by 40 % in 180 s; one worker, two seeds, the longest time that a seat was under its line (`e2e/spread.ts`):
+
+| markets | 120 a minute | 240 a minute |
+|---|---|---|
+| 1 | 70 to 88 slots | 22 to 32 |
+| 5 | 76 to 84 | not measured |
+| 10 | 110 to 142 | 22 to 48 |
+| 20 | 152 to 158 | 48 to 52 |
+| 40 | 258 to 264, and 88 of 160 still open after 600 slots | 80 to 102 |
+
+Nobody was broke at the mark in these runs and no buffer paid, but with 40 markets at 120 a minute the marks were up to 35 % above their prices. So one worker at 120 a minute is enough for about five markets that fall together, at 240 for about twenty.
+
 Winners of a pool past its stop: with 400 small ones beside a large one, at 120 a minute, one of them is served within 8 slots all the time, the large one is marked after 4 and closed after 23 (`CROWD_WINS`). To close all 400 takes many minutes; the mark waits meanwhile. Small seats on the pool's own side, 400 and 600 of them, with somebody who opens more elsewhere all the time: 19 to 21 slots (`REVIEW_S1`; 1,303 with the head before).
 
 ## How many requests it needs

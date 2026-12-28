@@ -1,0 +1,16 @@
+// How long seats stay under their line when the same seats, with the same money, are in M markets whose prices all fall together: at `pace` (part of a 1500th a slot) down to `to`. Not a test: SEED=5 LEAN_REAL_PROGRAMS=1 node --import tsx/esm src/lean/saver/e2e/spread.ts M SEATS REQUESTS_A_MINUTE SAVERS NODES 0.6 600 1
+import { Sim, U } from "./sim.js";
+import { math, sideOfMarket, unsettledPnl } from "../../rewrite/vendor/core2/index.js";
+const [M, N, perMin, savers, nodes, to, slots, pace] = process.argv.slice(2).map(Number), usd = 4_000 / (M * N);
+const s = new Sim(Number(process.env.SEED ?? 1)), { w } = s; s.slotMs = [240, 240]; const ps: any[] = [], all: any[] = [];
+for (let i = 0; i < M; i++) { const p = await s.market(`T${i}`, 200_000 / M, 50_000 / M); for (let j = 0; j < N; j++) all.push({ p, x: s.sit(p, usd, true, 2_300), from: 0, under: 0, broke: false, short: 0 }); ps.push(p); }
+const money = () => ps.map((p) => ({ lp: s.money(p.lp), buf: Number(w.M(p.l.market).buffer) / 1e6 })), sum = (l: { lp: number; buf: number }[]) => [l.reduce((n, x) => n + x.lp, 0), l.reduce((n, x) => n + x.buf, 0)];
+for (let i = 0; i < savers; i++) s.saver(Array.from({ length: nodes }, () => s.node({ perSec: perMin / 60 })), { perMin });
+await s.run(60); const first = w.landed.length; const had = sum(money()), at = w.slot; let px = 1, lagMost = 0, away = 0, n = 0;
+s.each.push((slot) => { px = Math.max(to, px * (1 - pace / 1500)); if (slot % 5 === 0) for (const p of ps) s.price(p, px); if (slot % 2) return; const ms = new Map(ps.map((p) => [p, w.M(p.l.market)]));
+  for (const m of ms.values()) { const lag = Number(m.markPrice) / 1e6 / px - 1; lagMost = Math.max(lagMost, lag); if (lag > 0.02) away++; n++; }
+  for (const y of all) { if (!w.get(y.x.pfl)) continue; const m = ms.get(y.p)! as any, q = w.P(y.x), l = q.legs.find((k: any) => k.rawBasis > 0n); if (!l) { y.from = 0; continue; } const size = math.worth(sideOfMarket(m, l.side), l.rawBasis), has = q.capital + q.totalLockedMm + l.posPnl + unsettledPnl(m, l), worth = (size * m.markPrice) / U, atPrice = Number(has) + (Number(size) * (px * 1e6 - Number(m.markPrice))) / 1e6;
+    if (has < 0n) y.broke = true; if (atPrice < 0) y.short = Math.max(y.short, -atPrice / 1e6); if (has * 8n < worth) { y.from ||= slot; y.under = Math.max(y.under, slot - y.from); } else y.from = 0; } });
+await s.run(slots, () => !all.some((y) => s.open(y.x))); const now = sum(money());
+console.log(JSON.stringify({ M, N, usd, perMin, savers, nodes, to, pace, slots: w.slot - at, open: all.filter((y) => s.open(y.x)).length, underMax: Math.max(...all.map((y) => y.under)), broke: all.filter((y) => y.broke).length, owesAtPrice: all.filter((y) => y.short > 0).length, owed: all.reduce((n, y) => n + y.short, 0).toFixed(2), lagMost: (lagMost * 100).toFixed(1) + "%", awayPart: (away / n).toFixed(2), lp: (now[0] - had[0]).toFixed(2), buffer: (now[1] - had[1]).toFixed(2), sends: s.savers.map((k) => k.is.sends), marksPerTx: (() => { const l = w.landed.slice(first).map((x: any) => x.ops.filter((o: string) => o.startsWith("feed_relay")).length).filter((n: number) => n); return (l.reduce((a: number, b: number) => a + b, 0) / l.length).toFixed(2) + " in " + l.length + " tx"; })() }));
+process.exit(0);

@@ -26,7 +26,7 @@ const UNITS = 25_000, LEAST_UNITS = 50_000, OTHER_UNITS = 400_000, MOST_UNITS = 
 /** a blockhash serves for this long, and for OLD_MS when no new one is to be had (it lives for 150 slots, 30 s at the fastest) */ const HASH_MS = 10_000, OLD_MS = 20_000;
 /** The fee a unit in micro-lamports: at first, and four times as much for every STEP_SLOTS that this very thing waits since it was sent first (not when it may be that the program leaves him alone: that would be paid for ever). Nothing else raises it, and the next thing begins at the bottom.
  * Marks are due all day; what is about a seat is rare and has money on it, so that is offered at the top when it is sent again */ const FEE = 5_000, STEP_SLOTS = 12, SEAT_STEP_SLOTS = 1;
-interface Due { since: number; /** when it was sent first: what waits for its place is not late, only what does not work is */ first: number | null; sent: number; tries: number }
+interface Due { since: number; /** when it was sent first: what waits for its place is not late, only what does not work is */ first: number | null; sent: number; tries: number; /** of a market's mark: where it stood then */ of?: bigint }
 
 /** one transaction: its parts */ type Load = Job[][];
 
@@ -54,8 +54,10 @@ export class Saver extends Reader {
   protected wants(late: (id: string) => number): Job[] { const { percolator, dex } = this.o.pins; return [...this.pools.values()].flatMap(({ pool }) => { try { return due(pool, percolator, dex, BigInt(this.slot), late); } catch (e) { this.say(`due:${pool.m.key}`, `DUE ${pool.name}: ${errText(e).slice(0, 160)}`); return []; } }); }
   /** the same, and since when */
   plan(): Job[] {
+    // (how long a mark was tried in vain is counted from when it moved last)
+    for (const [k, { pool: { m } }] of this.pools) { const d = this.due.get(`mark:${k}`); if (d && d.of !== m.markPrice) this.due.delete(`mark:${k}`); }
     const out: Job[] = [], seen = new Set<string>(), late = (id: string) => { const d = this.due.get(id); return d && d.first !== null ? this.slot - d.first : 0; };
-    for (const j of this.wants(late)) { if (j.kind === "mark") j.id += `:${this.pools.get(j.market)!.pool.m.lastOracleSlot}`; out.push(j); for (const id of [j.id, `${j.kind}:${j.market}`]) { seen.add(id); if (!this.due.has(id)) this.due.set(id, { since: this.slot, first: null, sent: -Infinity, tries: 0 }); }}
+    for (const j of this.wants(late)) { if (j.kind === "mark") j.id += `:${this.pools.get(j.market)!.pool.m.lastOracleSlot}`; out.push(j); for (const id of [j.id, `${j.kind}:${j.market}`]) { seen.add(id); if (!this.due.has(id)) this.due.set(id, { since: this.slot, first: null, sent: -Infinity, tries: 0, of: this.pools.get(j.market)!.pool.m.markPrice }); }}
     for (const id of this.due.keys()) if (!seen.has(id)) this.due.delete(id); return (this.jobs = out);
   }
   /** the instructions of one part of a transaction: one job, or several seats of one pool in one op 22 */
@@ -77,7 +79,7 @@ export class Saver extends Reader {
   /** what of it is still due: a look since then can have shown that some of it is done */
   private still(load: Load): Load { return load.filter((l) => l.every((j) => this.due.has(j.id) && this.pools.has(j.market))); }
   private async fire(load: Load): Promise<void> {
-    if (!load.length) return; const at = this.slot, jobs = load.flat(), all = jobs.map((j) => this.due.get(j.id)!); for (const d of [...all, this.due.get(`${jobs[0].kind}:${jobs[0].market}`)!]) { d.sent = at; d.first ??= at; }
+    if (!load.length) return; const at = this.slot, jobs = load.flat(), all = jobs.map((j) => this.due.get(j.id)!); for (const d of [...all, ...jobs.map((j) => this.due.get(`${j.kind}:${j.market}`)!)]) { d.sent = at; d.first ??= at; }
     const up = Math.max(...jobs.map((j, i) => (j.sure ? Math.floor((at - all[i].first!) / (j.kind === "mark" ? STEP_SLOTS : SEAT_STEP_SLOTS)) : 0))), tries = Math.max(...all.map((d) => d.tries++)), parts = load.map((l) => this.made(l)), text = `${jobs[0].text}${jobs.length > 1 ? ` and ${jobs.length - 1} more` : ""}`;
     const units = Math.max(LEAST_UNITS, Math.min(MOST_UNITS, load.reduce((n, l, i) => n + (KNOWN.has(l[0].kind) ? UNITS * (parts[i].length + (l[0].seat ? l.length : l[0].kind === "two" ? 2 : 0)) : OTHER_UNITS), 0)));
     // (above the lowest fee only what the purse has. Not enough for this step: the lowest, so that it saves up for it; a step in between would be paid for and not land)
