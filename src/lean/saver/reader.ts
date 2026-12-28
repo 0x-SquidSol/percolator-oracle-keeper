@@ -20,7 +20,7 @@ import { type Feed, type Pool, type Seat } from "./work.js";
 /** an answer so many slots behind the newest one is only used when there is no other */ const BEHIND = 12;
 /** the relay lets a mark go a 1500th for each slot since it did last, however often it is asked: so it is asked when so many have gone by */ const PACE = 1_500n, PAID_SLOTS = 10n;
 const KEYS = 100;
-/** does the node say that it will not answer for what was asked for (and not that it has a bad moment), so that asking for it once more is of no use? */ const refused = (e: unknown): boolean => /invalid|excluded|forbidden|denied|not (allowed|permitted|supported)|too (large|big)|too many (?!requests)|\b(400|403|413)\b|-3260\d|-32010/i.test(errText(e));
+/** does the node say that it will not answer for what was asked for (and not that it has a bad moment), so that asking for it once more is of no use? (-32603, an internal error, is a bad moment) */ const refused = (e: unknown): boolean => /invalid|excluded|forbidden|denied|not (allowed|permitted|supported)|too (large|big)|too many (?!requests)|\b(400|403|413)\b|-3260[0-2]|-32010/i.test(errText(e));
 /** the bank's own clock is the first account of an answer; what a node says beside it can be wrong */
 const slotOf = (r: { context: { slot: number }; value: ({ data: Buffer } | null)[] }): number => { const c = r.value[0]; if (!c || c.data.length < 40) throw new Error("an answer without the clock"); return Math.min(r.context.slot, Number(Buffer.from(c.data).readBigUInt64LE(0))); };
 

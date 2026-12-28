@@ -34,7 +34,8 @@ export class Helper extends Saver {
   /** every launched market, not only those with positions */
   override live(): Set<string> { return new Set([...this.records.keys(), ...super.live()]); }
 
-  /** (it lives off lists: a node that gives none is of no use to it) */ override get stuckMs(): number { return this.sinceLookMs; }
+  /** since when the launcher's lists leave markets out */ private shortMs: number | null = null;
+  /** (it lives off lists: a node that gives none, or short ones, is of no use to it) */ override get stuckMs(): number { return Math.max(this.sinceLookMs, this.shortMs === null ? 0 : this.now - this.shortMs); }
   override async round(): Promise<number> {
     const t = this.now, { nodes, perMin } = this.o, from = nodes.asked; await this.launched(); await this.see(() => 2);
     await Promise.all([this.recs(), this.fees()].map((p) => p.catch((e) => this.say("extra", `EXTRA failed: ${String(e?.message ?? e).slice(0, 160)}`))));
@@ -45,7 +46,10 @@ export class Helper extends Saver {
 
   // ---- what only this one reads
   private async launched(): Promise<void> {
-    for (const x of (await this.ours((await this.many(this.o.pins.launcher, [{ dataSize: MARKET_RECORD_SIZE }])).rows))) if (x.oracleClass === ORACLE_CLASS.feedRelay) this.records.set(x.market.toBase58(), x); // (a record never goes away: a list without it is short)
+    const all = await this.ours((await this.many(this.o.pins.launcher, [{ dataSize: MARKET_RECORD_SIZE }])).rows), shown = new Set(all.map((x) => x.market.toBase58()));
+    // (a record never goes away: a list without one that we know is short, and so is an empty one while the launcher counts markets. What it shows is taken all the same)
+    const short = [...this.records.keys()].some((k) => !shown.has(k)) || (!all.length && this.counts.split(",").some((n) => Number(n) > 0)); this.shortMs = short ? this.shortMs ?? this.now : null;
+    for (const x of all) if (x.oracleClass === ORACLE_CLASS.feedRelay) this.records.set(x.market.toBase58(), x);
   }
   /** is there a new market, one whose creator is not done yet, or a close that an owner asked for? */
   private async grew(): Promise<boolean> {
